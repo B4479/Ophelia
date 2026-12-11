@@ -18,6 +18,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
         with:
           cmdline-tools-version: '12266719'
@@ -35,6 +36,11 @@ jobs:
           "$RUNNER_TEMP/native-stream-test"
       - name: Application regression tests and release build
         run: bash gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --console=plain
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-release
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 7
       - name: Create new signature and encrypted recovery backup
         run: |
           mkdir -p dist recovery
@@ -43,7 +49,7 @@ jobs:
         run: |
           BT="$ANDROID_HOME/build-tools/35.0.0"
           "$BT/zipalign" -P 16 -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
-          "$BT/apksigner" sign --ks "$RUNNER_TEMP/ophelia-signing/ophelia-release.p12" --ks-key-alias ophelia --ks-pass "file:$RUNNER_TEMP/ophelia-signing/password.txt" --key-pass "file:$RUNNER_TEMP/ophelia-signing/password.txt" --v1-signing-enabled false --out dist/Ophelia-v0.3.3-arm64-v8a.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/ophelia-signing/ophelia-release.p12" --ks-key-alias ophelia --ks-pass "file:$RUNNER_TEMP/ophelia-signing/password.txt" --v1-signing-enabled false --out dist/Ophelia-v0.3.3-arm64-v8a.apk "$RUNNER_TEMP/aligned.apk"
           "$BT/apksigner" verify --verbose --print-certs dist/Ophelia-v0.3.3-arm64-v8a.apk > dist/SIGNATURE.txt
           "$BT/zipalign" -c -P 16 4 dist/Ophelia-v0.3.3-arm64-v8a.apk
           python3 tools/verify_apk.py dist/Ophelia-v0.3.3-arm64-v8a.apk > dist/NATIVE-ALIGNMENT.json
