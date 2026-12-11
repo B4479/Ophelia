@@ -1,0 +1,67 @@
+name: Publish verified v0.3.3
+on:
+  push:
+    branches: [main]
+    paths: [release/publish-v0.3.3.json]
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: publish-v0.3.3
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Verify selected successful build and download its APK
+        run: |
+          python3 - <<'PY'
+          import json,os,re
+          p=json.load(open("release/publish-v0.3.3.json"))
+          assert p["tag"] == "v0.3.3" and p["backup_verified"] is True
+          assert re.fullmatch("[0-9a-f]{40}",p["source_commit"])
+          assert re.fullmatch("[0-9a-f]{64}",p["apk_sha256"])
+          assert isinstance(p["run_id"],int)
+          with open(os.environ["GITHUB_ENV"],"a") as out:
+              for k,v in {"SOURCE_COMMIT":p["source_commit"],"BUILD_RUN":p["run_id"],"APK_SHA256":p["apk_sha256"]}.items():
+                  out.write(f"{k}={v}\n")
+          PY
+          SOURCE=$(jq -r .source_commit release/publish-v0.3.3.json)
+          RUN=$(jq -r .run_id release/publish-v0.3.3.json)
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .head_sha)" = "$SOURCE"
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .conclusion)" = success
+          gh run download "$RUN" --name release-candidate --dir dist
+      - name: Verify exact APK and publish release
+        run: |
+          test "$(cat dist/SOURCE-COMMIT.txt)" = "$SOURCE_COMMIT"
+          test "$(sha256sum dist/Ophelia-v0.3.3-arm64-v8a.apk | cut -d' ' -f1)" = "$APK_SHA256"
+          cd dist
+          sha256sum --check SHA256SUMS
+          cd ..
+          python3 tools/verify_apk.py dist/Ophelia-v0.3.3-arm64-v8a.apk
+          if gh release view v0.3.3 --json isDraft > "$RUNNER_TEMP/release-state.json" 2>/dev/null; then
+            test "$(jq -r .isDraft "$RUNNER_TEMP/release-state.json")" = true
+          else
+            gh release create v0.3.3 --target "$SOURCE_COMMIT" --title "Ophelia v0.3.3" --notes-file release/NOTES-v0.3.3.md --draft
+          fi
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/v0.3.3" --jq .object.sha)" = "$SOURCE_COMMIT"
+          gh release upload v0.3.3 dist/Ophelia-v0.3.3-arm64-v8a.apk dist/SHA256SUMS dist/SIGNATURE.txt dist/SOURCE-COMMIT.txt dist/NATIVE-ALIGNMENT.json --clobber
+          test "$(gh release view v0.3.3 --json assets --jq '.assets | length')" = 5
+          gh release edit v0.3.3 --draft=false --latest --notes-file release/NOTES-v0.3.3.md
+      - name: Create portable source repository
+        run: |
+          git fetch origin tag v0.3.3
+          git bundle create Ophelia-v0.3.3.bundle --branches --tags
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: source-repository
+          path: Ophelia-v0.3.3.bundle
+          retention-days: 30
