@@ -33,14 +33,24 @@ private val VMuted: Color get() = AppColors.muted
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PdfViewerScreen(db: Db, docId: Long, initialPage: Int, onBack: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val doc = remember(docId) { db.docById(docId) }
-    var page by remember { mutableStateOf((initialPage - 1).coerceAtLeast(0)) }
+    var page by remember(docId) { mutableStateOf((initialPage - 1).coerceAtLeast(0)) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var pageCount by remember { mutableStateOf(0) }
+    var extractedText by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(docId, page) {
         error = null
+        extractedText = null
+        bitmap = null
+        if (doc != null && doc.kind != "pdf") {
+            pageCount = doc.pages.coerceAtLeast(1)
+            extractedText = withContext(Dispatchers.IO) { db.documentText(docId, page + 1) }
+                .ifBlank { "这一节没有已提取文本" }
+            return@LaunchedEffect
+        }
         val path = doc?.srcPath
         if (path == null) {
             error = "找不到原文件（可能是旧文档）"
@@ -76,7 +86,7 @@ fun PdfViewerScreen(db: Db, docId: Long, initialPage: Int, onBack: () -> Unit) {
                 title = {
                     Column {
                         Text(doc?.name ?: "原文", fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                        Text("第 ${page + 1} 页 / 共 $pageCount 页", fontSize = 11.sp, color = VMuted)
+                        Text(if (doc?.kind == "pdf") "第 ${page + 1} 页 / 共 $pageCount 页" else "提取文本 · 第 ${page + 1} 节 / 共 $pageCount 节", fontSize = 11.sp, color = VMuted)
                     }
                 },
                 navigationIcon = {
@@ -106,7 +116,12 @@ fun PdfViewerScreen(db: Db, docId: Long, initialPage: Int, onBack: () -> Unit) {
     ) { pad ->
         Box(Modifier.padding(pad).fillMaxSize().background(AppColors.card)) {
             val b = bitmap
-            if (b != null) {
+            if (extractedText != null) {
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(extractedText!!, color = AppColors.text, modifier = Modifier.fillMaxSize()
+                        .verticalScroll(rememberScrollState()).padding(16.dp))
+                }
+            } else if (b != null) {
                 Image(
                     bitmap = b.asImageBitmap(),
                     contentDescription = "PDF 第 ${page + 1} 页",

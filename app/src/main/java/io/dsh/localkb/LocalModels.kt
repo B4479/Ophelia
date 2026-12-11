@@ -19,6 +19,7 @@ object LocalModels {
         val note: String,
         val url: String,
         val sizeBytes: Long = 0L,
+        val sha256: String? = null,
     )
 
     /** 向量模型（内置在 APK 的 assets 里，只读展示）。 */
@@ -82,11 +83,14 @@ object LocalModels {
     }
 
     /** 下载到 .part，完成后改名；支持断点续传（Range）。 */
+    @Synchronized
     fun download(
         context: Context,
         spec: Spec,
+        canceller: StreamCanceller? = null,
         onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
     ): Result<File> = runCatching {
+        if (canceller?.cancelled == true) throw java.util.concurrent.CancellationException()
         val dest = file(context, spec)
         val part = File(dest.parentFile, dest.name + ".part")
 
@@ -102,7 +106,9 @@ object LocalModels {
             .get()
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        canceller?.call = call
+        call.execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
 
             // 断点续传必须拿到 206，且 Content-Range 起点与本地长度一致；否则从头重下
@@ -114,20 +120,29 @@ object LocalModels {
                 part.delete()
                 if (resp.code == 206) error("服务器返回了非预期范围")
                 val req2 = Request.Builder().url(spec.url).get().build()
-                client.newCall(req2).execute().use { r2 ->
+                val retry = client.newCall(req2)
+                canceller?.call = retry
+                retry.execute().use { r2 ->
                     if (!r2.isSuccessful) error("HTTP ${r2.code}")
-                    writeBody(r2, part, 0L, spec, onProgress)
+                    writeBody(r2, part, 0L, canceller, onProgress)
                 }
             } else {
-                writeBody(resp, part, if (resuming) start else 0L, spec, onProgress)
+                writeBody(resp, part, if (resuming) start else 0L, canceller, onProgress)
             }
         }
-        val expected = runCatching { spec.sizeLabel }.getOrNull()
-        if (expected != null && spec.sizeBytes > 0 && part.length() != spec.sizeBytes) {
-            error("下载长度不符：期望 ${spec.sizeBytes}，实际 ${part.length()}")
+        if (canceller?.cancelled == true) throw java.util.concurrent.CancellationException()
+        if (spec.sizeBytes > 0 && part.length() != spec.sizeBytes) error("下载长度不符")
+        if (!spec.sha256.isNullOrBlank()) {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            part.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) { val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) }
+            }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actual.equals(spec.sha256, ignoreCase = true)) { part.delete(); error("模型校验失败") }
         }
-        if (dest.exists()) dest.delete()
-        if (!part.renameTo(dest)) error("重命名失败")
+        if (canceller?.cancelled == true) throw java.util.concurrent.CancellationException()
+        java.nio.file.Files.move(part.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         dest
     }
 
@@ -136,9 +151,13 @@ object LocalModels {
         resp: okhttp3.Response,
         part: File,
         start: Long,
-        spec: Spec,
+        canceller: StreamCanceller?,
         onProgress: (Long, Long) -> Unit,
     ) {
+        if (resp.code == 206) {
+            val offset = resp.header("Content-Range")?.substringAfter("bytes ")?.substringBefore("-")?.toLongOrNull()
+            require(offset == start) { "服务器返回范围不匹配" }
+        }
         val body = resp.body ?: error("空响应")
         val len = body.contentLength()
         val total = if (len >= 0) start + len else -1L
@@ -147,6 +166,7 @@ object LocalModels {
             java.io.FileOutputStream(part, start > 0).use { out ->
                 val buf = ByteArray(1 shl 16)
                 while (true) {
+                    if (canceller?.cancelled == true) throw java.util.concurrent.CancellationException()
                     val n = input.read(buf)
                     if (n <= 0) break
                     out.write(buf, 0, n)
@@ -155,5 +175,6 @@ object LocalModels {
                 }
             }
         }
+        if (total >= 0 && done != total) error("下载响应未完整接收")
     }
 }

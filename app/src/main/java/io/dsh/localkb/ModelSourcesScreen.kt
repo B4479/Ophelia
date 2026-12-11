@@ -26,7 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 下载源管理：内置推荐源 + 手动新增/编辑/删除 + 粘贴 JSON 导入。 */
+/** 下载地址收藏：内置推荐源 + 手动新增/编辑/删除 + 粘贴 JSON 导入。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelSourcesScreen(db: Db, onBack: () -> Unit) {
@@ -56,7 +56,7 @@ fun ModelSourcesScreen(db: Db, onBack: () -> Unit) {
         containerColor = AppColors.bg,
         topBar = {
             TopAppBar(
-                title = { Text("下载源管理", fontWeight = FontWeight.SemiBold) },
+                title = { Text("下载地址收藏", fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回", tint = AppColors.text)
@@ -69,7 +69,7 @@ fun ModelSourcesScreen(db: Db, onBack: () -> Unit) {
         Column(Modifier.padding(pad).fillMaxSize().padding(horizontal = 14.dp)) {
             Spacer(Modifier.height(8.dp))
             Text(
-                "下载源决定「其它模型」里能看到什么。内置源已收录本机可跑的 7 个模型；你也可以粘贴 JSON 清单导入更多。",
+                "保存模型下载地址供参考；收藏地址不会安装或添加模型。可安装的模型请到模型选择页查看。",
                 color = AppColors.muted, fontSize = 11.sp
             )
             Spacer(Modifier.height(10.dp))
@@ -191,7 +191,7 @@ fun ModelSourcesScreen(db: Db, onBack: () -> Unit) {
                     if (t.isNotEmpty()) {
                         scope.launch {
                             val count = withContext(Dispatchers.IO) { importSource(db, t) }
-                            message = if (count > 0) "已导入 $count 个模型（见「其它模型」列表）" else "未识别到可用内容"
+                            message = if (count > 0) "已收藏 $count 个下载地址" else "未识别到可用内容"
                             showImport = false
                             reload()
                         }

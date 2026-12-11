@@ -8,10 +8,10 @@ import kotlin.math.ln
  */
 object Hybrid {
 
-    private class CacheEntry(val chunks: List<StoredChunk>, val count: Int, val stamp: Long)
+    private class CacheEntry(val chunks: List<StoredChunk>, val count: Int)
 
     @Volatile
-    private var cache: MutableMap<Long, CacheEntry> = HashMap()
+    private var cache: MutableMap<Long, CacheEntry> = java.util.concurrent.ConcurrentHashMap()
 
     fun invalidate(kbId: Long) {
         cache.remove(kbId)
@@ -21,7 +21,7 @@ object Hybrid {
         val count = db.chunkCount(kbId)
         cache[kbId]?.let { if (it.count == count) return it.chunks }
         val loaded = db.chunksOfKb(kbId)
-        cache[kbId] = CacheEntry(loaded, loaded.size, System.currentTimeMillis())
+        cache[kbId] = CacheEntry(loaded, loaded.size)
         return loaded
     }
 
@@ -78,7 +78,14 @@ object Hybrid {
         if (cands.isEmpty()) return emptyList()
         val nb = minmax(cands.map { it.bm25 }.toDoubleArray())
         val nd = minmax(cands.map { it.dense }.toDoubleArray())
-        val order = (0 until cands.size).sortedByDescending { 0.65 * nd[it] + 0.35 * nb[it] }.take(finalK)
+        val counts = HashMap<Long, Int>()
+        val order = (0 until cands.size).sortedByDescending { 0.65 * nd[it] + 0.35 * nb[it] }
+            .filter { i ->
+                val id = cands[i].kbId
+                val used = counts[id] ?: 0
+                if (used >= (topKPerKb[id] ?: 5).coerceAtLeast(0)) false
+                else { counts[id] = used + 1; true }
+            }.take(finalK.coerceAtLeast(0))
         return order.map { i ->
             val c = cands[i]
             Hit(c.chunk.docId, c.chunk.docName, c.chunk.page, c.chunk.text,

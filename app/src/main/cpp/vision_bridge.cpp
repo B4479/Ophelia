@@ -1,4 +1,5 @@
 #include <jni.h>
+#include "jni_utf8.h"
 #include <android/log.h>
 #include <string>
 #include <vector>
@@ -29,13 +30,7 @@ static void log_cb(enum ggml_log_level level, const char * text, void * /*user*/
     __android_log_print(prio, "mtmd-native", "%s", text);
 }
 
-static std::string jstr_to_std(JNIEnv * env, jstring s) {
-    if (s == nullptr) return "";
-    const char * c = env->GetStringUTFChars(s, nullptr);
-    std::string out(c ? c : "");
-    if (c) env->ReleaseStringUTFChars(s, c);
-    return out;
-}
+static std::string jstr_to_std(JNIEnv * env, jstring value) { return java_to_utf8(env, value); }
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_io_dsh_localkb_LocalVision_nativeLoad(
@@ -144,6 +139,7 @@ Java_io_dsh_localkb_LocalVision_nativeDescribe(
         return env->NewStringUTF("（图片编码失败）");
     }
 
+    llama_memory_clear(llama_get_memory(vctx->lctx), true);
     llama_pos n_past = 0;
     const int32_t eval_ret = mtmd_helper_eval_chunks(
             vctx->mctx, vctx->lctx, chunks, 0, 0, 512, true, &n_past);
@@ -184,7 +180,7 @@ Java_io_dsh_localkb_LocalVision_nativeDescribe(
     }
 
     LOGI("described %d chars", (int) out.size());
-    return env->NewStringUTF(out.c_str());
+    return utf8_to_java(env, out);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

@@ -43,7 +43,9 @@ object PromptPolicy {
     fun trim(text: String, max: Int): String {
         if (max <= 0 || text.isEmpty()) return ""
         if (text.length <= max) return text
-        val cut = text.substring(0, max)
+        var end = max - 1
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+        val cut = text.substring(0, end)
         val idx = cut.lastIndexOfAny(charArrayOf('。', '\n', '！', '？', '.', ';', '；'))
         val body = if (idx > max * 6 / 10) cut.substring(0, idx + 1) else cut
         return body + "…"

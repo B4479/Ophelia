@@ -186,26 +186,28 @@ object Catalog {
 
     fun mmprojFile(context: Context, m: Model): File? = m.mmprojName?.let { File(LocalModels.dir(context), it) }
 
+    @Synchronized
     fun delete(context: Context, m: Model): Boolean {
         if (m.builtin) return false
-        LocalLlm.unload()
+        if (m.type == TYPE_VISION) LocalVision.unload() else LocalLlm.unload()
         var ok = runCatching { file(context, m).delete() }.getOrDefault(false)
         mmprojFile(context, m)?.let { ok = runCatching { it.delete() }.getOrDefault(false) || ok }
         return ok
     }
 
     /** 下载（主模型 + 可选 mmproj），进度回调为 0..1。 */
+    @Synchronized
     fun download(
         context: Context,
         m: Model,
+        canceller: StreamCanceller? = null,
         onProgress: (Float, String) -> Unit,
     ): Result<Unit> = runCatching {
-        val total = 1f
         val mainSpec = LocalModels.Spec(
             id = m.id, name = m.name, fileName = m.fileName,
-            sizeLabel = m.sizeLabel, note = m.desc, url = m.url,
+            sizeLabel = m.sizeLabel, note = m.desc, url = m.url, sizeBytes = m.sizeBytes, sha256 = m.sha256,
         )
-        LocalModels.download(context, mainSpec) { done, all ->
+        LocalModels.download(context, mainSpec, canceller) { done, all ->
             val p = if (all > 0) done.toFloat() / all else 0f
             onProgress(p * if (m.mmprojName != null) 0.58f else 1f, "主模型 ${done / 1048576}/${all / 1048576} MB")
         }.getOrThrow()
@@ -213,38 +215,14 @@ object Catalog {
         if (m.mmprojName != null && m.mmprojUrl != null) {
             val projSpec = LocalModels.Spec(
                 id = m.id + "-mmproj", name = m.name + " 视觉编码器", fileName = m.mmprojName,
-                sizeLabel = m.mmprojSizeLabel ?: "", note = "", url = m.mmprojUrl,
+                sizeLabel = m.mmprojSizeLabel ?: "", note = "", url = m.mmprojUrl, sizeBytes = m.mmprojSizeBytes, sha256 = m.mmprojSha256,
             )
-            LocalModels.download(context, projSpec) { done, all ->
+            LocalModels.download(context, projSpec, canceller) { done, all ->
                 val p = if (all > 0) done.toFloat() / all else 0f
                 onProgress(0.58f + p * 0.42f, "视觉编码器 ${done / 1048576}/${all / 1048576} MB")
             }.getOrThrow()
         }
-        // P1-5：字节数 + SHA-256 校验，通过才认为下载成功
-        val mainFile = file(context, m)
-        if (m.sizeBytes > 0 && mainFile.length() != m.sizeBytes) {
-            mainFile.delete()
-            error("主模型大小不符：${mainFile.length()} / ${m.sizeBytes}")
-        }
-        if (!m.sha256.isNullOrBlank()) {
-            val actual = sha256(mainFile)
-            if (!actual.equals(m.sha256, ignoreCase = true)) {
-                mainFile.delete()
-                error("主模型校验失败：$actual")
-            }
-        }
-        m.mmprojName?.let { name ->
-            val f = File(LocalModels.dir(context), name)
-            if (m.mmprojSizeBytes > 0 && f.length() != m.mmprojSizeBytes) {
-                f.delete(); error("视觉编码器大小不符")
-            }
-            if (!m.mmprojSha256.isNullOrBlank()) {
-                val actual = sha256(f)
-                if (!actual.equals(m.mmprojSha256, ignoreCase = true)) {
-                    f.delete(); error("视觉编码器校验失败：$actual")
-                }
-            }
-        }
+        // LocalModels 在安装前完成长度和摘要校验。
         onProgress(1f, "完成")
     }
 }

@@ -1,4 +1,5 @@
 #include <jni.h>
+#include "jni_utf8.h"
 #include <android/log.h>
 #include <string>
 #include <vector>
@@ -23,30 +24,9 @@ struct Session {
 
 std::once_flag g_backend_once;
 
-std::string jstring_to_std(JNIEnv * env, jstring s) {
-    if (s == nullptr) return {};
-    const char * chars = env->GetStringUTFChars(s, nullptr);
-    std::string out(chars ? chars : "");
-    if (chars) env->ReleaseStringUTFChars(s, chars);
-    return out;
-}
-
-jstring std_to_jstring(JNIEnv * env, const std::string & s) {
-    return env->NewStringUTF(s.c_str());
-}
-
-// 将 UTF-8 安全地交给 Kotlin（避免 NewStringUTF 遇到 4 字节字符出问题）
-jstring utf8_to_jstring(JNIEnv * env, const std::string & s) {
-    jclass cls = env->FindClass("java/lang/String");
-    jmethodID ctor = env->GetMethodID(cls, "<init>", "([BLjava/lang/String;)V");
-    jbyteArray bytes = env->NewByteArray((jsize) s.size());
-    env->SetByteArrayRegion(bytes, 0, (jsize) s.size(), reinterpret_cast<const jbyte *>(s.data()));
-    jstring charset = env->NewStringUTF("UTF-8");
-    jstring out = (jstring) env->NewObject(cls, ctor, bytes, charset);
-    env->DeleteLocalRef(bytes);
-    env->DeleteLocalRef(charset);
-    return out;
-}
+std::string jstring_to_std(JNIEnv * env, jstring value) { return java_to_utf8(env, value); }
+jstring std_to_jstring(JNIEnv * env, const std::string & value) { return utf8_to_java(env, value); }
+jstring utf8_to_jstring(JNIEnv * env, const std::string & value) { return utf8_to_java(env, value); }
 
 std::vector<std::string> read_string_array(JNIEnv * env, jobjectArray arr) {
     std::vector<std::string> out;
@@ -205,7 +185,7 @@ Java_io_dsh_localkb_LocalLlm_nativeApplyTemplate(
 JNIEXPORT jstring JNICALL
 Java_io_dsh_localkb_LocalLlm_nativeGenerate(
         JNIEnv * env, jclass, jlong handle, jstring jprompt,
-        jint maxTokens, jfloat temp, jfloat topP, jobject sink, jobjectArray jstops) {
+        jint maxTokens, jfloat temp, jfloat topP, jint topK, jfloat repPenalty, jobject sink, jobjectArray jstops) {
 
     auto * s = reinterpret_cast<Session *>(handle);
     if (s == nullptr || s->ctx == nullptr) return env->NewStringUTF("");
@@ -262,10 +242,16 @@ Java_io_dsh_localkb_LocalLlm_nativeGenerate(
 
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(topP > 0 ? topP : 0.9f, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp > 0 ? temp : 0.8f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(1234));
+    llama_sampler_chain_add(smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(s->vocab), 64, repPenalty > 0 ? repPenalty : 1.0f, 0.0f, 0.0f));
+    if (temp <= 0) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(topK));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(std::clamp(topP, 0.0f, 1.0f), 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    }
+    for (const auto token : tokens) llama_sampler_accept(smpl, token);
 
     // Kotlin 回调
     jclass sinkCls = nullptr;
@@ -276,69 +262,56 @@ Java_io_dsh_localkb_LocalLlm_nativeGenerate(
     }
 
     std::string out;
+    std::string pending;
     bool stopped = false;
+    bool cancelled = false;
+    auto emit = [&](size_t count) {
+        if (count == 0) return true;
+        std::string piece = pending.substr(0, count);
+        pending.erase(0, count);
+        out += piece;
+        if (onToken == nullptr) return true;
+        jstring js = utf8_to_java(env, piece);
+        const jboolean cont = env->CallBooleanMethod(sink, onToken, js);
+        env->DeleteLocalRef(js);
+        return !env->ExceptionCheck() && cont != JNI_FALSE;
+    };
     for (int i = 0; i < limit && !stopped; ++i) {
+        // The empty callback polls cancellation even when no complete character can be emitted.
+        if (onToken != nullptr) {
+            jstring empty = env->NewStringUTF("");
+            const jboolean cont = env->CallBooleanMethod(sink, onToken, empty);
+            env->DeleteLocalRef(empty);
+            if (env->ExceptionCheck() || cont == JNI_FALSE) { cancelled = true; break; }
+        }
         llama_token id = llama_sampler_sample(smpl, s->ctx, -1);
         if (llama_vocab_is_eog(s->vocab, id)) break;
-
-        char buf[256];
-        int len = llama_token_to_piece(s->vocab, id, buf, sizeof(buf), 0, true);
-        if (len > 0) {
-            std::string piece(buf, len);
-
-            // 片段内命中停止标记 → 截断
-            for (const auto & m : stops) {
-                if (m.empty()) continue;
-                auto pos = piece.find(m);
-                if (pos != std::string::npos) {
-                    piece = piece.substr(0, pos);
-                    stopped = true;
-                    break;
-                }
-            }
-            if (!piece.empty()) {
-                out += piece;
-                if (onToken != nullptr) {
-                    jstring js = utf8_to_jstring(env, piece);
-                    jboolean cont = env->CallBooleanMethod(sink, onToken, js);
-                    env->DeleteLocalRef(js);
-                    if (cont == JNI_FALSE) break;   // Kotlin 侧要求停止
-                }
-            }
-            if (stopped) break;
-            // 标记可能被拆成多个 token：检查累计输出结尾
-            if (ends_with_any(out, stops)) {
-                // 去掉已写出的标记尾部（一般上一步已在片段内截断，这里兜底）
-                for (const auto & m : stops) {
-                    if (!m.empty() && out.size() >= m.size() &&
-                        out.compare(out.size() - m.size(), m.size(), m) == 0) {
-                        out.erase(out.size() - m.size());
-                        break;
-                    }
-                }
-                break;
-            }
+        std::vector<char> piece(256);
+        int len = llama_token_to_piece(s->vocab, id, piece.data(), static_cast<int>(piece.size()), 0, true);
+        if (len < 0) {
+            piece.resize(-len);
+            len = llama_token_to_piece(s->vocab, id, piece.data(), static_cast<int>(piece.size()), 0, true);
         }
-
+        if (len > 0) pending.append(piece.data(), len);
+        size_t cut = std::string::npos;
+        for (const auto & stop : stops) {
+            if (!stop.empty()) cut = std::min(cut, pending.find(stop));
+        }
+        if (cut != std::string::npos) { pending.resize(cut); stopped = true; }
+        const size_t safe = stopped ? complete_utf8_prefix(pending, pending.size()) : safe_stream_prefix(pending, stops);
+        if (!emit(safe)) { cancelled = true; break; }
+        if (stopped) break;
         llama_batch one = llama_batch_get_one(&id, 1);
         if (llama_decode(s->ctx, one) != 0) {
             LOGE("decode token failed at %d", i);
             break;
         }
     }
-
+    if (!cancelled && !stopped) emit(complete_utf8_prefix(pending, pending.size()));
+    if (sinkCls != nullptr) env->DeleteLocalRef(sinkCls);
     llama_sampler_free(smpl);
+    return utf8_to_java(env, out);
 
-    // 兜底：从最早出现的标记处截断
-    size_t cut = std::string::npos;
-    for (const auto & m : stops) {
-        if (m.empty()) continue;
-        auto pos = out.find(m);
-        if (pos != std::string::npos && (cut == std::string::npos || pos < cut)) cut = pos;
-    }
-    if (cut != std::string::npos) out = out.substr(0, cut);
-
-    return utf8_to_jstring(env, out);
 }
 
 } // extern "C"

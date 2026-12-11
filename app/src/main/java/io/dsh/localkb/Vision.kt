@@ -21,18 +21,15 @@ object Vision {
     const val DEFAULT_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     const val DEFAULT_MODEL = "qwen3-vl-plus"
 
-    fun loadConfig(db: Db): Config? {
-        val key = db.getSetting("vision_key")?.takeIf { it.isNotBlank() } ?: return null
-        val base = db.getSetting("vision_base")?.takeIf { it.isNotBlank() } ?: DEFAULT_BASE
-        val model = db.getSetting("vision_model")?.takeIf { it.isNotBlank() } ?: DEFAULT_MODEL
-        return Config(base.trimEnd('/'), key, model)
-    }
+    fun loadConfig(db: Db): Config? = ModelPrefs.cloudModel(db, ModelPrefs.visionSel(db))
+        ?.let { Config(it.baseUrl.trimEnd('/'), it.apiKey, it.model) }
 
     /** 把图片 base64 发给视觉模型，返回文字描述/识别结果。 */
     fun describe(
         config: Config,
         imageBase64: String,
         mime: String = "image/jpeg",
+        canceller: StreamCanceller? = null,
         prompt: String = "请用中文描述这张图片的内容；如果图中有文字，请完整提取出来。",
     ): Result<String> = runCatching {
         val content = JSONArray()
@@ -53,7 +50,9 @@ object Vision {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        canceller?.call = call
+        call.execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}: ${text.take(200)}")
             JSONObject(text).getJSONArray("choices").getJSONObject(0)

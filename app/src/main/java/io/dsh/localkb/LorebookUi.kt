@@ -478,11 +478,11 @@ fun NewLorebookDialog(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
 /** 本会话内已命中的条目（粘性），chatId -> entryIds。 */
 object LoreSticky {
     private val map = HashMap<Long, MutableSet<Long>>()
-    fun hit(chatId: Long, ids: Collection<Long>) {
+    @Synchronized fun hit(chatId: Long, ids: Collection<Long>) {
         map.getOrPut(chatId) { mutableSetOf() }.addAll(ids)
     }
-    fun set(chatId: Long): Set<Long> = map[chatId] ?: emptySet()
-    fun clear(chatId: Long) { map.remove(chatId) }
+    @Synchronized fun set(chatId: Long): Set<Long> = map[chatId]?.toSet() ?: emptySet()
+    @Synchronized fun clear(chatId: Long) { map.remove(chatId) }
 }
 
 private fun splitKeys(raw: String?): List<String> =
@@ -496,12 +496,14 @@ fun lorebookBlock(
     chatId: Long,
     lorebookIds: List<Long>,
     query: String,
+    history: List<MessageRow>? = null,
+    useSticky: Boolean = true,
 ): String? {
     if (lorebookIds.isEmpty()) return null
     val books = lorebookIds.mapNotNull { id -> runCatching { db.lorebookById(id) }.getOrNull() }
     if (books.isEmpty()) return null
 
-    val stickyOn = GenParamsStore.stickyEnabled(db)
+    val stickyOn = GenParamsStore.stickyEnabled(db) && useSticky
     val sticky = if (stickyOn) LoreSticky.set(chatId) else emptySet()
     val hitIds = ArrayList<Long>()
     val sb = StringBuilder()
@@ -512,11 +514,9 @@ fun lorebookBlock(
         if (entries.isEmpty()) continue
 
         val maxDepth = entries.filter { it.mode == MODE_KEYWORD }.maxOfOrNull { it.scanDepth } ?: 0
-        val recentText = if (maxDepth > 0) {
-            runCatching { db.recentMessagesText(chatId, maxDepth) }.getOrDefault("")
-        } else ""
+        val recent = history ?: db.messages(chatId, maxDepth.coerceAtLeast(1))
         fun corpusFor(e: LoreEntry): String =
-            if (e.scanDepth > 0) recentText + "\n" + query else query
+            recent.takeLast(e.scanDepth.coerceAtLeast(0)).joinToString("\n") { it.content } + "\n" + query
         fun hitKeys(text: String, raw: String?, caseSensitive: Boolean): Boolean =
             splitKeys(raw).any { k ->
                 if (caseSensitive) text.contains(k) else text.contains(k, ignoreCase = true)

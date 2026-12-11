@@ -111,8 +111,8 @@ class Embedder(context: Context, modelAsset: String = "bge-small-zh-v1.5.onnx") 
         val opts = OrtSession.SessionOptions()
         opts.setIntraOpNumThreads(4)
         opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        val bytes = context.assets.open(modelAsset).readBytes()
-        session = env.createSession(bytes, opts)
+        val bytes = context.assets.open(modelAsset).use { it.readBytes() }
+        session = opts.use { env.createSession(bytes, it) }
         tokenizer = BertTokenizer.fromAssets(context, "vocab.txt")
 
         // Probe dimension with a tiny input.

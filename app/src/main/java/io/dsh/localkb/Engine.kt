@@ -1,13 +1,6 @@
 package io.dsh.localkb
 
 import android.content.Context
-import android.net.Uri
-import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
-import com.tom_roush.pdfbox.pdmodel.PDDocument
-import com.tom_roush.pdfbox.text.PDFTextStripper
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -31,139 +24,6 @@ object EmbedderHolder {
     }
 }
 
-object PdfImport {
-
-    /** 从私有副本文件解析（后台任务用，避免依赖会失效的 SAF uri）。 */
-    fun extractFile(context: Context, file: java.io.File): Result<List<Pair<Int, String>>> = runCatching {
-        PDFBoxResourceLoader.init(context.applicationContext)
-        val out = ArrayList<Pair<Int, String>>()
-        java.io.FileInputStream(file).use { input ->
-            val doc = PDDocument.load(
-                input,
-                MemoryUsageSetting.setupMixed(32L * 1024 * 1024).setTempDir(context.cacheDir)
-            )
-            try {
-                val stripper = PDFTextStripper()
-                val pages = doc.numberOfPages
-                for (i in 1..pages) {
-                    val text = try {
-                        stripper.startPage = i
-                        stripper.endPage = i
-                        stripper.getText(doc)
-                    } catch (t: Throwable) {
-                        ""
-                    }
-                    out.add(i to text)
-                }
-            } finally {
-                doc.close()
-            }
-        }
-        out
-    }
-
-    /** Extract text per page. Returns list of (pageNumber, text). */
-    fun extract(context: Context, uri: Uri): Result<List<Pair<Int, String>>> = runCatching {
-        PDFBoxResourceLoader.init(context.applicationContext)
-        val out = ArrayList<Pair<Int, String>>()
-        context.contentResolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "无法打开文件" }
-            val doc = PDDocument.load(
-                input,
-                MemoryUsageSetting.setupMixed(32L * 1024 * 1024).setTempDir(context.cacheDir)
-            )
-            try {
-                val stripper = PDFTextStripper()
-                val pages = doc.numberOfPages
-                for (i in 1..pages) {
-                    val text = try {
-                        stripper.startPage = i
-                        stripper.endPage = i
-                        stripper.getText(doc)
-                    } catch (t: Throwable) {
-                        ""
-                    }
-                    out.add(i to text)
-                }
-            } finally {
-                doc.close()
-            }
-        }
-        out
-    }
-}
-
-class ImportEngine(private val context: Context, private val db: Db) {
-
-    suspend fun importDocument(
-        kbId: Long,
-        uri: Uri,
-        displayName: String,
-        onProgress: (String) -> Unit = {}
-    ): Result<Int> = withContext(Dispatchers.IO) {
-        val docId = db.addDoc(kbId, displayName)
-        try {
-            onProgress("解析 PDF…")
-            db.setDocStatus(docId, "parsing")
-            val pages = PdfImport.extract(context, uri).getOrElse { e ->
-                db.updateDoc(docId, 0, 0, "failed")
-                return@withContext Result.failure(e)
-            }
-
-            val texts = pages.map { it.second }
-            val totalChars = texts.sumOf { it.length }
-            if (totalChars < 20) {
-                db.updateDoc(docId, pages.size, totalChars, "empty")
-                onProgress("没有可提取的文字（可能是扫描件）")
-                return@withContext Result.success(0)
-            }
-
-            onProgress("切分文本…")
-            val items = ArrayList<Triple<Int, String, FloatArray>>()
-            val embedder = EmbedderHolder.get(context)
-
-            var done = 0
-            val totalChunks = texts.sumOf { Chunker.split(it).size }
-            for ((idx, pageText) in texts.withIndex()) {
-                val pageNo = pages[idx].first
-                for (chunk in Chunker.split(pageText)) {
-                    onProgress("向量化 $done/$totalChunks")
-                    val vec = embedder.embed(chunk)
-                    items.add(Triple(pageNo, chunk, vec))
-                    done++
-                }
-                if (idx % 10 == 0) db.setDocStatus(docId, "embedding $done/$totalChunks")
-            }
-
-            onProgress("写入向量库…")
-            db.addChunks(kbId, docId, items)
-            db.updateDoc(docId, pages.size, totalChars, "ready")
-            onProgress("完成：$done 块")
-            Result.success(done)
-        } catch (t: Throwable) {
-            db.setDocStatus(docId, "failed")
-            Result.failure(t)
-        }
-    }
-}
-
-object Retriever {
-    fun search(db: Db, kbId: Long, queryVec: FloatArray, topK: Int = 5): List<Hit> {
-        val chunks = db.chunksOfKb(kbId)
-        if (chunks.isEmpty()) return emptyList()
-        return chunks.map { c ->
-            Hit(c.docId, c.docName, c.page, c.text, cosine(queryVec, c.emb), cosine(queryVec, c.emb))
-        }.sortedByDescending { it.score }.take(topK)
-    }
-
-    private fun cosine(a: FloatArray, b: FloatArray): Float {
-        val n = minOf(a.size, b.size)
-        var s = 0f
-        for (i in 0 until n) s += a[i] * b[i]
-        return s
-    }
-}
-
 class StreamCanceller {
     @Volatile
     var cancelled: Boolean = false
@@ -171,6 +31,10 @@ class StreamCanceller {
 
     @Volatile
     var call: okhttp3.Call? = null
+        set(value) {
+            field = value
+            if (cancelled) value?.cancel()
+        }
 
     fun cancel() {
         cancelled = true
@@ -186,13 +50,8 @@ object Llm {
 
     data class Config(val baseUrl: String, val apiKey: String, val model: String)
 
-    fun loadConfig(db: Db): Config? {
-        val base = db.getSetting("llm_base") ?: return null
-        val key = db.getSetting("llm_key") ?: return null
-        val model = db.getSetting("llm_model") ?: return null
-        if (base.isBlank() || key.isBlank() || model.isBlank()) return null
-        return Config(base, key, model)
-    }
+    fun loadConfig(db: Db): Config? = ModelPrefs.cloudModel(db, ModelPrefs.chatSel(db))
+        ?.let { Config(it.baseUrl, it.apiKey, it.model) }
 
     /** 通用多轮对话（聊天模式用，带人设）。 */
     fun chat(

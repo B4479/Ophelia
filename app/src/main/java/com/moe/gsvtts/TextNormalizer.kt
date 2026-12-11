@@ -23,7 +23,11 @@ object TextNormalizer {
         '‘' to ',', '’' to ',', '"' to ',', '\'' to ',',
     )
 
-    fun normalize(text: String): String {
+    fun normalize(raw: String): String {
+        val text = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC).map { c ->
+            val digit = Character.digit(c, 10)
+            if (digit >= 0) ('0'.code + digit).toChar() else c
+        }.joinToString("")
         val sb = StringBuilder(text.length + 16)
         var i = 0
         while (i < text.length) {
@@ -65,25 +69,31 @@ object TextNormalizer {
     private fun readDigits(s: String): String = s.map { digits[it - '0'] }.joinToString("")
 
     private fun readInteger(s: String): String {
-        if (s.isEmpty()) return ""
-        val n = s.trimStart('0')
-        if (n.isEmpty()) return "零"
-        if (n.length > 8) return readDigits(n) // 太长就按位读
-        val sb = StringBuilder()
-        var zero = false
-        for ((idx, ch) in n.withIndex()) {
-            val d = ch - '0'
-            val unitIdx = n.length - 1 - idx
-            if (d == 0) {
-                zero = true
-            } else {
-                if (zero && sb.isNotEmpty()) sb.append('零')
+        val value = s.trimStart('0')
+        if (value.isEmpty()) return "零"
+        if (value.length > 16) return readDigits(value)
+        val groups = value.reversed().chunked(4).map { it.reversed().toInt() }
+        val bigUnits = arrayOf("", "万", "亿", "兆")
+        val result = StringBuilder()
+        var gap = false
+        for (i in groups.indices.reversed()) {
+            val group = groups[i]
+            if (group == 0) { if (result.isNotEmpty()) gap = true; continue }
+            if (result.isNotEmpty() && (gap || group < 1000)) result.append('零')
+            gap = false
+            val section = group.toString()
+            var zero = false
+            for ((at, c) in section.withIndex()) {
+                val digit = c - '0'
+                if (digit == 0) { zero = true; continue }
+                if (zero) result.append('零')
                 zero = false
-                if (!(d == 1 && unitIdx == 1 && idx == 0)) sb.append(digits[d])
-                if (unitIdx in 1..3) sb.append(units[unitIdx])
+                result.append(digits[digit])
+                val unit = section.length - at - 1
+                if (unit > 0) result.append(units[unit])
             }
-            if (unitIdx == 4 && sb.isNotEmpty()) sb.append('万')
+            result.append(bigUnits[i])
         }
-        return sb.toString()
+        return result.toString().let { if (it.startsWith("一十")) it.drop(1) else it }
     }
 }

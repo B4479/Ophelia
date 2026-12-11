@@ -58,6 +58,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -262,6 +263,9 @@ fun ChatScreen(
     var meAvatar by remember { mutableStateOf<String?>(null) }
     var aiAvatar by remember { mutableStateOf<String?>(null) }
     val localCancel = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    DisposableEffect(Unit) {
+        onDispose { localCancel.set(true); canceller?.cancel() }
+    }
     val expanded = remember { mutableStateMapOf<Long, Boolean>() }
     val textExpanded = remember { mutableStateMapOf<Long, Boolean>() }
 
@@ -297,6 +301,7 @@ fun ChatScreen(
     }
 
     suspend fun openChat(row: ChatRow) {
+        if (sending) { notice = "请先停止生成，再切换会话"; return }
         val prev = current
         if (prev != null && prev.id != row.id) discardIfEmpty(prev, row.id)
         current = row
@@ -406,7 +411,8 @@ fun ChatScreen(
     }
 
     fun createChatSession(characterId: Long?, customTitle: String = "") {
-        val loreIds = newChatLoreIds
+        if (sending) { notice = "请先停止生成"; return }
+        val loreIds = newChatLoreIds.ifEmpty { listOfNotNull(newChatLorebookId) }
         scope.launch {
             val title = customTitle.ifBlank { nowTitle("新对话") }
             val id = withContext(Dispatchers.IO) {
@@ -420,7 +426,7 @@ fun ChatScreen(
             reloadLists()
             openChat(row)
             drawerState.close()
-            notice = if (characterId == null) null else null
+            notice = null
         }
     }
 
@@ -432,6 +438,7 @@ fun ChatScreen(
         assistantAvatar: String? = null,
         customTitle: String = "",
     ) {
+        if (sending) { notice = "请先停止生成"; return }
         scope.launch {
             val title = customTitle.ifBlank { nowTitle("工作") }
             val kbsJson = org.json.JSONArray(kbs).toString()
@@ -471,213 +478,101 @@ fun ChatScreen(
      * 返回 (文本, 模型标识)
      */
     suspend fun generateStreaming(
-        chat: ChatRow,
-        userText: String,
-        parentId: Long?,
-        providerOverride: String?,
-        onDelta: (String) -> Unit,
+        chat: ChatRow, userText: String, parentId: Long?,
+        providerOverride: String?, onDelta: (String) -> Unit,
     ): Pair<String, String> {
-        val chatSel = ModelPrefs.chatSel(db)
-        val provider = providerOverride ?: if (ModelPrefs.isCloud(chatSel)) "cloud" else "local"
-        val cloudRow = ModelPrefs.cloudModel(db, chatSel)
-        val cfg = if (provider == "cloud") {
-            cloudRow?.let { Llm.Config(it.baseUrl, it.apiKey, it.model) } ?: Llm.loadConfig(db)
-        } else null
-        if (provider == "cloud" && cfg == null) {
-            return "（未配置云端模型：请到 设置 → 模型选择 添加云端 API，或切换为本地模型）" to "none"
+        suspend fun checkRunning() {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (localCancel.get()) throw kotlinx.coroutines.CancellationException("已停止生成")
         }
+        checkRunning()
+        val selected = ModelPrefs.chatSel(db)
+        val provider = providerOverride ?: if (ModelPrefs.isCloud(selected)) "cloud" else "local"
+        val cloudRow = if (provider == "cloud") ModelPrefs.cloudModel(db, selected)
+            ?: if (providerOverride == "cloud") db.listCloudModels().firstOrNull { it.type == Catalog.TYPE_CHAT } else null
+            else null
+        val cfg = cloudRow?.let { Llm.Config(it.baseUrl, it.apiKey, it.model) }
+        if (provider == "cloud" && cfg == null) error("未选择有效的云端聊天模型")
+        val localModel = ModelPrefs.localModel(selected)
+            ?: ModelPrefs.localModel(ModelPrefs.DEFAULT_CHAT) ?: error("本地模型配置无效")
+        val localFile = Catalog.file(context, localModel)
         val gp = GenParamsStore.effective(db, chat.id, chat.mode)
-        val localCatalog = ModelPrefs.localModel(chatSel)
-        val localFile = localCatalog?.let { Catalog.file(context, it) }
-        val localLabel = localCatalog?.id ?: "qwen2.5-1.5b"
-
-        val card = chat.characterId?.let { cid ->
-            withContext(Dispatchers.IO) {
-                db.listCharacters().firstOrNull { it.id == cid }?.let { cr -> CardParser.fromJson(cr.cardJson, null) }
-            }
-        }
         val budget = PromptPolicy.forMode(chat.mode, provider)
+        val ancestors = withContext(Dispatchers.IO) { db.historyTo(chat.id, parentId) }
+        val historyRows = ancestors.filter { it.id != parentId && it.role in listOf("user", "assistant") }
+        val validIds = ancestors.map { it.id }.toSet()
+        val history = PromptPolicy.fitHistory(historyRows.map { it.role to ContextBuilder.message(it) }, budget.history)
+        val card = withContext(Dispatchers.IO) {
+            chat.characterId?.let { cid -> db.listCharacters().firstOrNull { it.id == cid } }
+                ?.let { CardParser.fromJson(it.cardJson, null) }
+        }
         val assistantBlock = chat.assistantPrompt?.takeIf { it.isNotBlank() }
         val personaCore = card?.let { CardParser.systemPromptFor(it, ProfileStore.displayName(db)) }
-            ?: "你是一个中文助手。默认用简体中文回答；回答简洁自然，不要重复用户的问题，也不要输出任何标记或特殊符号。"
-        val personaBase = if (assistantBlock != null) "$assistantBlock\n\n$personaCore" else personaCore
-        val personaFixed = PromptPolicy.trim(personaBase, budget.persona)
-        // 世界书：绑定了集锦就拼进系统提示词（按预算裁剪）
-        val loreBlock = if (chat.mode == MODE_CHAT && budget.lore > 0) {
-            withContext(Dispatchers.IO) {
-                runCatching { lorebookBlock(context, db, chat.id, currentLoreIds, userText) }.getOrNull()
-            }
+            ?: "你是一个中文助手。默认用简体中文回答；回答简洁自然。"
+        val lore = if (chat.mode == MODE_CHAT && budget.lore > 0) withContext(Dispatchers.IO) {
+            lorebookBlock(context, db, chat.id, db.chatLoreIds(chat.id), userText, historyRows,
+                useSticky = parentId == db.messages(chat.id, 1).lastOrNull()?.id)
         } else null
-        val loreText = loreBlock?.let { PromptPolicy.trim(it, budget.lore) }.orEmpty()
-        // 长会话记要（摘要）
-        val summaryText = withContext(Dispatchers.IO) { db.latestSummary(chat.id)?.text }
-            ?.let { PromptPolicy.trim(it, budget.summary) }
-            ?.takeIf { it.isNotBlank() }
-            ?.let {
-                if (chat.mode == MODE_WORK) "【会话记要（结论/依据/待办）】\n$it"
-                else "【前情摘要】\n$it"
-            }.orEmpty()
-        val memoryText = if (budget.memory > 0) {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val hits = LongMemory.recall(context, db, chat.id, userText)
-                    LongMemory.format(hits, budget.memory)
-                }.getOrDefault("")
-            }
+        val summary = withContext(Dispatchers.IO) { db.latestSummary(chat.id) }
+            ?.takeIf { it.coveredTo in validIds }?.text
+        val memory = if (budget.memory > 0) withContext(Dispatchers.IO) {
+            LongMemory.format(LongMemory.recall(context, db, chat.id, userText, validIds), budget.memory)
         } else ""
-        val presetPrompt = gp.systemPrompt?.takeIf { it.isNotBlank() }
-            ?.let { PromptPolicy.trim(it, budget.persona) }
-            .orEmpty()
-        val persona = ProfileStore.augment(
-            db,
-            listOf(presetPrompt, personaFixed, loreText, summaryText, memoryText).filter { it.isNotBlank() }.joinToString("\n\n")
-        )
-
-        withContext(Dispatchers.IO) {
-            runCatching {
-                db.log(
-                    "prompt", chat.id, provider,
-                    "persona=${persona.length} lore=${loreText.length} summary=${summaryText.length} memory=${memoryText.length} temp=${gp.temperature} max=${gp.maxTokens}"
-                )
-            }
-        }
-
-        if (chat.mode == MODE_WORK) {
-            val kbIds = kbIdsOf(chat)
-            if (kbIds.isEmpty()) {
-                // 没有引用知识库：直接当普通对话
-                val history = PromptPolicy.fitHistory(
-                    withContext(Dispatchers.IO) { db.messages(chat.id) }
-                        .filter { it.id != parentId && (it.role == "user" || it.role == "assistant") }
-                        .map { (if (it.role == "user") "user" else "assistant") to it.content },
-                    budget.history
-                )
-                return if (provider == "local") {
-                    localCancel.set(false)
-                    withContext(Dispatchers.IO) {
-                        LocalLlm.chat(context, persona, history, userText, maxTokens = gp.maxTokens, temperature = gp.temperature.toFloat()) { piece ->
-                            onDelta(piece)
-                            !localCancel.get()
-                        }
-                    }.getOrElse { "（本地模型生成失败：${it.message}）" } to "local:qwen2.5-1.5b"
-                } else {
-                    val c = StreamCanceller()
-                    canceller = c
-                    withContext(Dispatchers.IO) { Llm.chatStream(cfg!!, persona, history, userText, onDelta, c, params = gp) }
-                        .getOrElse { "（生成失败：${it.message}）" } to ("cloud:" + cfg!!.model)
-                }
-            }
-
+        val persona = ProfileStore.augment(db, listOfNotNull(
+            gp.systemPrompt?.let { PromptPolicy.trim(it, budget.persona) },
+            PromptPolicy.trim(listOfNotNull(assistantBlock, personaCore).joinToString("\n\n"), budget.persona),
+            lore?.let { PromptPolicy.trim(it, budget.lore) },
+            summary?.let { "【前情摘要】\n" + PromptPolicy.trim(it, budget.summary) },
+            memory.takeIf { it.isNotBlank() }
+        ).filter { it.isNotBlank() }.joinToString("\n\n"))
+        checkRunning()
+        var question = userText
+        var system = persona
+        lastCitations = null
+        val kbIds = if (chat.mode == MODE_WORK) kbIdsOf(chat) else emptyList()
+        if (kbIds.isNotEmpty()) {
             val emb = withContext(Dispatchers.Default) { EmbedderHolder.get(context).embed(userText) }
-            val kbsAll = withContext(Dispatchers.IO) { db.listKbs() }
-            // P2-3：所有库候选放在一起做统一归一化，避免小库最高分被拉到 1.0 挤掉相关大库
-            val tops = kbIds.associateWith { id -> kbsAll.firstOrNull { it.id == id }?.topK ?: 5 }
-            val usedTopKs = tops.values.toList()
-            val hits = withContext(Dispatchers.IO) {
-                Hybrid.searchMulti(db, kbIds, userText, emb, tops, 8)
+            checkRunning()
+            val tops = withContext(Dispatchers.IO) {
+                val all = db.listKbs()
+                kbIds.associateWith { id -> all.firstOrNull { it.id == id }?.topK ?: 5 }
             }
-            lastTopK = usedTopKs.maxOrNull() ?: 5
-            lastHitCount = hits.size
-            lastTopScore = hits.maxOfOrNull { it.dense } ?: 0f
-            // 按预算装片段：本地每段更短，云端可放更长；只把真正装进去的算作引用
-            val perChunk = if (provider == "local") 220 else 420
-            val kbBudget = if (budget.kb > 0) budget.kb else if (provider == "local") 1600 else 3800
-            val included = ArrayList<Hit>()
-            var usedChars = 0
-            for (h in hits) {
-                val body = PromptPolicy.trim(h.text, perChunk)
-                val cost = body.length + h.docName.length + 24
-                if (usedChars + cost > kbBudget && included.isNotEmpty()) break
-                included.add(h)
-                usedChars += cost
-                if (usedChars >= kbBudget) break
-            }
-            val citedHits = included
+            val hits = withContext(Dispatchers.IO) { Hybrid.searchMulti(db, kbIds, userText, emb, tops, 8) }
+            val included = ContextBuilder.hits(hits, if (provider == "local") 220 else 420,
+                budget.kb.coerceAtLeast(1), if (provider == "local") 2 else 8)
+            lastTopK = tops.values.maxOrNull() ?: 5
+            lastHitCount = included.size
+            lastTopScore = included.maxOfOrNull { it.dense } ?: 0f
             lastCitations = org.json.JSONArray().apply {
-                citedHits.forEachIndexed { i, h ->
-                    put(
-                        org.json.JSONObject().apply {
-                            put("n", i + 1)
-                            put("docId", h.docId)
-                            put("doc", h.docName)
-                            put("page", h.page)
-                            put(
-                                "unit",
-                                when (runCatching { db.docById(h.docId)?.kind }.getOrNull()) {
-                                    "pdf" -> "页"
-                                    "epub" -> "章"
-                                    "pptx" -> "页"
-                                    "csv" -> "行块"
-                                    else -> "节"
-                                }
-                            )
-                        }
-                    )
+                included.forEachIndexed { i, h ->
+                    put(org.json.JSONObject().put("n", i + 1).put("docId", h.docId)
+                        .put("doc", h.docName).put("page", h.page).put("unit",
+                            when (db.docById(h.docId)?.kind) { "pdf", "pptx" -> "页"; "epub" -> "章"; else -> "节" }))
                 }
             }.toString()
-
-            return if (provider == "local") {
-                val ctxText = included.take(2).mapIndexed { i, h ->
-                    "[${i + 1}]《${h.docName}》第${h.page}页\n" + PromptPolicy.trim(h.text, 250)
-                }.joinToString("\n\n")
-                val sys = ProfileStore.augment(
-                    db,
-                    (if (assistantBlock != null) "$assistantBlock\n" else "") +
-                        "只能依据资料回答，资料不足就直接说没有；引用用 [1] 标注。回答简短。"
-                )
-                val question = "资料片段：\n$ctxText\n\n问题：$userText"
-                localCancel.set(false)
-                withContext(Dispatchers.IO) {
-                    LocalLlm.chat(context, sys, emptyList(), question, maxTokens = gp.maxTokens, temperature = gp.temperature.toFloat(), modelFile = localFile) { piece ->
-                        onDelta(piece)
-                        !localCancel.get()
-                    }
-                }.getOrElse { "（本地模型生成失败：${it.message}）" } to "local:$localLabel"
-            } else {
-                val c = StreamCanceller()
-                canceller = c
-                val sys = (if (assistantBlock != null) "$assistantBlock\n" else "") +
-                    "你是一个严谨的知识库助手。只能依据给定的资料片段回答；资料不足直接说“资料中没有提到”。引用用 [1][2] 标注。"
-                withContext(Dispatchers.IO) {
-                    Llm.answerStreamCustom(cfg!!, ProfileStore.augment(db, sys), userText, included, onDelta, c, gp)
-                }.getOrElse { "（生成失败：${it.message}）" } to ("cloud:" + cfg!!.model)
-            }
+            system += "\n\n你是严谨的知识库助手。事实结论只能依据本轮给定资料；历史仅用于理解追问。资料不足就明确说明，引用使用 [1][2]。"
+            question = "资料片段：\n" + included.mapIndexed { i, h ->
+                "[" + (i + 1) + "]《" + h.docName + "》第" + h.page + "节\n" + h.text
+            }.joinToString("\n\n") + "\n\n问题：$userText"
         }
-
-        val historyAll = withContext(Dispatchers.IO) { db.messages(chat.id) }
-            .filter { it.id != parentId }
-            .filter { it.role == "user" || it.role == "assistant" }
-            .map { m ->
-                val parts = runCatching {
-                    val arr = org.json.JSONArray(m.attachments ?: "[]")
-                    (0 until arr.length()).mapNotNull { i ->
-                        val o = arr.getJSONObject(i)
-                        if (o.optString("type") == "file") {
-                            "[文档内容：" + o.optString("name") + "]\n" + o.optString("text")
-                        } else {
-                            val d = o.optString("desc")
-                            if (d.isBlank()) null else "[图片描述]\n" + d
-                        }
-                    }.filter { it.isNotBlank() }
-                }.getOrDefault(emptyList())
-                val content = if (parts.isEmpty()) m.content else
-                    m.content + "\n\n" + parts.joinToString("\n\n")
-                (if (m.role == "user") "user" else "assistant") to content
-            }
-        val history = PromptPolicy.fitHistory(historyAll, budget.history)
+        checkRunning()
         return if (provider == "local") {
-            localCancel.set(false)
-            withContext(Dispatchers.IO) {
-                LocalLlm.chat(context, persona, history, userText, maxTokens = gp.maxTokens, temperature = gp.temperature.toFloat(), modelFile = localFile) { piece ->
-                    onDelta(piece)
-                    !localCancel.get()
-                }
-            }.getOrElse { "（本地模型生成失败：${it.message}）" } to "local:$localLabel"
+            val reply = withContext(Dispatchers.IO) {
+                LocalLlm.chat(context, system, history, question, maxTokens = gp.maxTokens,
+                    temperature = gp.temperature.toFloat(), modelFile = localFile, params = gp,
+                    cancelled = { localCancel.get() }) { piece ->
+                    if (localCancel.get()) false else { onDelta(piece); true }
+                }.getOrThrow()
+            }
+            reply to ("local:" + localModel.id)
         } else {
             val c = StreamCanceller()
             canceller = c
-            withContext(Dispatchers.IO) { Llm.chatStream(cfg!!, persona, history, userText, onDelta, c, params = gp) }
-                .getOrElse { "（生成失败：${it.message}）" } to ("cloud:" + cfg!!.model)
+            if (localCancel.get()) c.cancel()
+            val reply = withContext(Dispatchers.IO) {
+                Llm.chatStream(cfg!!, system, history, question, onDelta, c, params = gp).getOrThrow()
+            }
+            reply to ("cloud:" + cfg!!.model)
         }
     }
 
@@ -718,6 +613,7 @@ fun ChatScreen(
         pendingDocPath = null
         pendingDocName = null
         pendingDocText = null
+        localCancel.set(false)
         sending = true
         lastCitations = null
         lastHitCount = 0
@@ -726,7 +622,7 @@ fun ChatScreen(
         streamingModel = null
         scope.launch {
             try {
-                val parent = messages.lastOrNull()?.id
+                val parent = messages.lastOrNull { it.chatId == row.id }?.id
                 // 图片：先走视觉模型拿描述，再作为本条消息上下文
                 var attachmentsJson: String? = null
                 var enriched = text
@@ -748,26 +644,25 @@ fun ChatScreen(
                 if (img != null) {
                     visionBusy = true
                     val desc = withContext(Dispatchers.IO) {
-                        val visionSel = ModelPrefs.visionSel(db)
+                        if (localCancel.get()) throw kotlinx.coroutines.CancellationException("已停止生成")
+                        val selection = ModelPrefs.visionSel(db)
                         val prompt = "请用中文描述这张图片；如果图中有文字，请完整提取出来。"
-                        val localText = if (!ModelPrefs.isCloud(visionSel)) {
-                            val vm = ModelPrefs.localModel(visionSel)
-                            if (vm != null && Catalog.isInstalled(context, vm)) {
-                                LocalVision.describeModel(context, vm, img, prompt, 256).getOrNull()
-                            } else null
-                        } else null
-                        if (!localText.isNullOrBlank()) {
-                            localText
+                        if (ModelPrefs.isCloud(selection)) {
+                            val cloud = ModelPrefs.cloudModel(db, selection) ?: error("云端识图模型已删除")
+                            val c = StreamCanceller()
+                            canceller = c
+                            if (localCancel.get()) c.cancel()
+                            val bytes = java.io.File(img).readBytes()
+                            Vision.describe(Vision.Config(cloud.baseUrl, cloud.apiKey, cloud.model),
+                                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
+                                prompt = prompt, canceller = c).getOrThrow()
                         } else {
-                            val row = ModelPrefs.cloudModel(db, visionSel)
-                            val cfg = row?.let { Vision.Config(it.baseUrl, it.apiKey, it.model) } ?: Vision.loadConfig(db)
-                            if (cfg == null) null else runCatching {
-                                val bytes = java.io.File(img).readBytes()
-                                val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                                Vision.describe(cfg, b64).getOrNull()
-                            }.getOrNull()
+                            val model = ModelPrefs.localModel(selection) ?: error("本地识图模型无效")
+                            if (!Catalog.isInstalled(context, model)) error("本地识图模型未安装，请先下载")
+                            LocalVision.describeModel(context, model, img, prompt, 256).getOrThrow()
                         }
                     }
+                    if (localCancel.get()) throw kotlinx.coroutines.CancellationException("已停止生成")
                     visionBusy = false
                     if (desc != null) pendingImageDesc = desc
                     attachmentsJson = org.json.JSONArray().put(
@@ -786,6 +681,7 @@ fun ChatScreen(
                     docPath != null -> "[文件] " + (docName ?: "")
                     else -> "[图片]"
                 }
+                if (localCancel.get()) throw kotlinx.coroutines.CancellationException("已停止生成")
                 val userMsgId = withContext(Dispatchers.IO) {
                     db.addMessage(row.id, "user", display, parent, attachments = attachmentsJson)
                 }
@@ -813,7 +709,7 @@ fun ChatScreen(
                     if (messages.count { it.role == "user" } == 1) db.touchChat(row.id, text.take(14))
                     // 长记忆：把这轮问答写成可检索片段
                     runCatching {
-                        val memUser = if (row.mode == MODE_WORK) "" else text
+                        val memUser = text
                         LongMemory.remember(context, db, row.id, id, memUser, reply)
                     }
                     // 长会话：超过窗口就压缩早期对话（失败静默，不影响本轮）
@@ -829,8 +725,9 @@ fun ChatScreen(
                 }
                 reloadLists()
             } catch (t: Throwable) {
-                notice = "（出错：${t.message}）"
+                notice = if (localCancel.get()) "已停止生成" else "（出错：${t.message}）"
             } finally {
+                visionBusy = false
                 sending = false
                 streamingText = null
                 streamingModel = null
@@ -840,11 +737,14 @@ fun ChatScreen(
     }
 
     fun regenerate(aiMsg: MessageRow, providerOverride: String?, kind: String) {
+        if (sending) return
+        localCancel.set(false)
+        lastCitations = null
         val row = current ?: return
-        val parentId = aiMsg.parentId
-        val userText = messages.firstOrNull { it.id == parentId }?.content
-            ?: messages.lastOrNull { it.role == "user" && it.id < aiMsg.id }?.content
-            ?: return
+        val parent = messages.firstOrNull { it.id == aiMsg.parentId }
+            ?: messages.lastOrNull { it.role == "user" && it.id < aiMsg.id } ?: return
+        val parentId = parent.id
+        val userText = ContextBuilder.message(parent)
         sending = true
         streamingText = ""
         scope.launch {
@@ -864,19 +764,11 @@ fun ChatScreen(
             } catch (t: Throwable) {
                 notice = "（生成失败：${t.message}）"
             } finally {
+                visionBusy = false
                 sending = false
                 streamingText = null
                 streamingModel = null
                 canceller = null
-            }
-        }
-    }
-
-    fun deleteAttachFiles(rows: List<MessageRow>) {
-        rows.forEach { m ->
-            parseAttachments(m.attachments).forEach { item ->
-                val refs = runCatching { db.attachmentRefCount(item.path, m.id) }.getOrDefault(0)
-                if (refs <= 0) runCatching { java.io.File(item.path).delete() }
             }
         }
     }
@@ -891,6 +783,7 @@ fun ChatScreen(
     }
 
     fun branchFrom(m: MessageRow) {
+        if (sending) return
         val row = current ?: return
         scope.launch {
             val newId = withContext(Dispatchers.IO) { db.branchChat(row, m.id) }
@@ -930,6 +823,7 @@ fun ChatScreen(
                             renameText = row.title
                         }) {
                             scope.launch {
+                                if (sending && current?.id == row.id) { notice = "请先停止生成，再删除会话"; return@launch }
                                 withContext(Dispatchers.IO) {
                                     db.deleteChat(row.id)
                                     if (db.getSetting("last_chat_id") == row.id.toString()) {
@@ -957,6 +851,7 @@ fun ChatScreen(
                             renameText = row.title
                         }) {
                             scope.launch {
+                                if (sending && current?.id == row.id) { notice = "请先停止生成，再删除会话"; return@launch }
                                 withContext(Dispatchers.IO) {
                                     db.deleteChat(row.id)
                                     if (db.getSetting("last_chat_id") == row.id.toString()) {
@@ -1275,7 +1170,7 @@ fun ChatScreen(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
-                                            cites.take(5).forEachIndexed { idx, pair ->
+                                            cites.forEachIndexed { idx, pair ->
                                                 val c = pair.first
                                                 val unit = pair.second
                                                 AssistChip(
@@ -2045,63 +1940,6 @@ fun ChatScreen(
     }
 
     // ---------- 首次启动引导 ----------
-    if (showOnboarding) {
-        fun finishGuide(target: String?) {
-            db.setSetting("onboarding_done", "1")
-            if (target != null) db.setSetting("guide_target", target)
-            showOnboarding = false
-            if (target != null) onOpenSettings("model")
-        }
-        AlertDialog(
-            onDismissRequest = { /* 必须选一项或点“直接进入” */ },
-            properties = androidx.compose.ui.window.DialogProperties(
-                dismissOnBackPress = false,
-                dismissOnClickOutside = false
-            ),
-            containerColor = AppColors.card,
-            titleContentColor = AppColors.text,
-            textContentColor = AppColors.text,
-            title = { Text("开始使用 Ophelia", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column {
-                    Text("选一种方式开始，之后可在「设置 → 模型选择」随时切换。", color = AppColors.muted, fontSize = 12.sp)
-                    Spacer(Modifier.height(14.dp))
-                    ListItem(
-                        headlineContent = { Text("配置云端 API") },
-                        supportingContent = {
-                            Text("填写地址与密钥，立刻可用；不需要下载大文件", color = AppColors.muted, fontSize = 11.sp)
-                        },
-                        leadingContent = { Icon(Icons.Filled.Cloud, null, tint = AppColors.accent) },
-                        modifier = Modifier.clickable { finishGuide("cloud") }
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    ListItem(
-                        headlineContent = { Text("下载本地模型") },
-                        supportingContent = {
-                            Text("完全离线，需下载 0.4–1.7 GB；手机配置较好时更推荐", color = AppColors.muted, fontSize = 11.sp)
-                        },
-                        leadingContent = { Icon(Icons.Filled.Download, null, tint = AppColors.accent) },
-                        modifier = Modifier.clickable { finishGuide("local") }
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        "直接进入",
-                        color = AppColors.muted,
-                        fontSize = 12.sp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { finishGuide(null) }
-                            .padding(vertical = 6.dp),
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-                }
-            },
-            confirmButton = {},
-            dismissButton = {}
-        )
-    }
-
-    // ---------- 新对话：选角色卡 ----------
     if (showNewChatMenu) {
         AlertDialog(
             onDismissRequest = { showNewChatMenu = false },
@@ -2157,341 +1995,6 @@ fun ChatScreen(
         )
     }
 
-    if (showCharPicker) {
-        AlertDialog(
-            onDismissRequest = { showCharPicker = false },
-            title = { Text("选择角色卡") },
-            text = {
-                if (characters.isEmpty()) {
-                    Text("还没有角色卡，请先到 设置 → 角色卡 导入", color = ChMuted, fontSize = 13.sp)
-                } else {
-                    Column {
-                        characters.forEach { cr ->
-                            ListItem(
-                                headlineContent = { Text(cr.name) },
-                                supportingContent = {
-                                    Text(
-                                        if (cr.voiceId.isNullOrBlank()) "未绑定音色" else "已绑定音色",
-                                        color = ChMuted, fontSize = 11.sp
-                                    )
-                                },
-                                modifier = Modifier.clickable {
-                                    showCharPicker = false
-                                    // 卡片自带世界书时自动预选
-                                    if (newChatLorebookId == null) {
-                                        db.getSetting("char_lore_${cr.id}")?.toLongOrNull()?.let { bid ->
-                                            runCatching { db.lorebookById(bid) }.getOrNull()?.let { bk ->
-                                                newChatLorebookId = bk.id
-                                                newChatLoreName = bk.name
-                                            }
-                                        }
-                                    }
-                                    createChatSession(cr.id, newChatTitle.trim())
-                                    newChatTitle = ""
-                                }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { showCharPicker = false }) { Text("取消") } }
-        )
-    }
-
-    // ---------- 新工作任务 ----------
-    if (showNewWorkMenu) {
-        AlertDialog(
-            onDismissRequest = { showNewWorkMenu = false },
-            title = { Text("新工作任务") },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        value = newWorkTitle,
-                        onValueChange = { newWorkTitle = it },
-                        label = { Text("任务名称（可留空）") },
-                        placeholder = { Text("留空则按时间命名", color = ChMuted, fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    ListItem(
-                        headlineContent = { Text("引用知识库") },
-                        supportingContent = {
-                            Text(
-                                if (newWorkKbs.isEmpty()) "未选择" else "已选 ${newWorkKbs.size} 个知识库",
-                                color = if (newWorkKbs.isEmpty()) ChMuted else ChAccent, fontSize = 12.sp
-                            )
-                        },
-                        modifier = Modifier.clickable { showNewKbPicker = true }
-                    )
-                    ListItem(
-                        headlineContent = { Text("设定工作助理") },
-                        supportingContent = {
-                            Text(
-                                newAssistantName.ifBlank { if (newAssistantPrompt.isNotBlank()) "已设定提示词" else "未设置（可选：规定输出格式/模板）" },
-                                color = if (newAssistantName.isBlank()) ChMuted else ChAccent, fontSize = 12.sp
-                            )
-                        },
-                        modifier = Modifier.clickable {
-                            assistantForNew = true
-                            assistantAvatarPath = null
-                            // 默认携带写作助理提示词（可改可清空）
-                            if (newAssistantPrompt.isBlank()) newAssistantPrompt = DEFAULT_ASSISTANT_PROMPT
-                            showAssistantEditor = true
-                        }
-                    )
-                    ListItem(
-                        headlineContent = { Text("直接对话") },
-                        supportingContent = { Text("不引库、不设助理，直接开始", color = ChMuted, fontSize = 12.sp) },
-                        modifier = Modifier.clickable {
-                            showNewWorkMenu = false
-                            createWorkSession(emptyList(), "", "", "", null, newWorkTitle.trim())
-                            newWorkTitle = ""
-                        }
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    showNewWorkMenu = false
-                    createWorkSession(
-                        newWorkKbs, newAssistantName, newAssistantNote, newAssistantPrompt,
-                        assistantAvatarPath, newWorkTitle.trim()
-                    )
-                    newWorkTitle = ""
-                }) { Text("开始") }
-            },
-            dismissButton = { TextButton(onClick = { showNewWorkMenu = false }) { Text("取消") } }
-        )
-    }
-
-    // ---------- 知识库多选 ----------
-    if (showNewKbPicker || showChatKbPicker) {
-        AlertDialog(
-            onDismissRequest = { showNewKbPicker = false; showChatKbPicker = false },
-            title = { Text("引用知识库") },
-            text = {
-                if (allKbs.isEmpty()) {
-                    Text("还没有知识库", color = ChMuted, fontSize = 13.sp)
-                } else {
-                    Column {
-                        allKbs.forEach { kb ->
-                            val checked = pickKbs.contains(kb.id)
-                            Row(
-                                Modifier.fillMaxWidth().clickable {
-                                    pickKbs = if (checked) pickKbs - kb.id else pickKbs + kb.id
-                                }.padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(checked = checked, onCheckedChange = {
-                                    pickKbs = if (checked) pickKbs - kb.id else pickKbs + kb.id
-                                })
-                                Spacer(Modifier.width(6.dp))
-                                Column {
-                                    Text(kb.name, color = AppColors.text, fontSize = 14.sp)
-                                    Text("TopK ${kb.topK}", color = ChMuted, fontSize = 11.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (showChatKbPicker) {
-                        val row = current
-                        if (row != null) {
-                            val json = org.json.JSONArray(pickKbs.toList()).toString()
-                            scope.launch {
-                                withContext(Dispatchers.IO) {
-                                    db.updateChatKbs(row.id, if (pickKbs.isEmpty()) null else json)
-                                }
-                                val fresh = withContext(Dispatchers.IO) { db.chatById(row.id) }
-                                if (fresh != null) current = fresh
-                            }
-                        }
-                        showChatKbPicker = false
-                    } else {
-                        newWorkKbs = pickKbs.toList()
-                        showNewKbPicker = false
-                    }
-                }) { Text("确定") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showNewKbPicker = false; showChatKbPicker = false }) { Text("取消") }
-            }
-        )
-    }
-
-    // ---------- 工作助理编辑 ----------
-    if (showAssistantEditor) {
-        AlertDialog(
-            onDismissRequest = { showAssistantEditor = false },
-            title = { Text(if (assistantForNew) "设定工作助理" else "工作助理") },
-            text = {
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        AvatarCircle(assistantAvatarPath, 48.dp, fallbackIcon = Icons.Filled.Person)
-                        Spacer(Modifier.width(10.dp))
-                        TextButton(onClick = { assistantAvatarPicker.launch("image/*") }) {
-                            Text("选择头像", color = ChAccent, fontSize = 13.sp)
-                        }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = newAssistantName,
-                        onValueChange = { newAssistantName = it },
-                        label = { Text("名称") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = newAssistantNote,
-                        onValueChange = { newAssistantNote = it },
-                        label = { Text("备注") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = newAssistantPrompt,
-                        onValueChange = { newAssistantPrompt = it },
-                        label = { Text("提示词（规定输出格式/模板）") },
-                        minLines = 3,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val row = current
-                    if (!assistantForNew && row != null) {
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                db.updateChatAssistant(
-                                    row.id,
-                                    newAssistantName.ifBlank { null },
-                                    newAssistantNote.ifBlank { null },
-                                    newAssistantPrompt.ifBlank { null },
-                                    assistantAvatarPath
-                                )
-                            }
-                            val fresh = withContext(Dispatchers.IO) { db.chatById(row.id) }
-                            if (fresh != null) current = fresh
-                        }
-                    }
-                    showAssistantEditor = false
-                }) { Text("保存") }
-            },
-            dismissButton = { TextButton(onClick = { showAssistantEditor = false }) { Text("取消") } }
-        )
-    }
-
-    // ---------- 音色 ----------
-    if (showVoicePicker) {
-        val voices = remember(showVoicePicker) { TtsVoices.list(context) }
-        val currentVoiceId = current?.let { voiceFor(it)?.id }
-        AlertDialog(
-            onDismissRequest = { showVoicePicker = false },
-            title = { Text("朗读音色") },
-            text = {
-                if (voices.isEmpty()) {
-                    Text("还没有导入声音包", color = ChMuted, fontSize = 13.sp)
-                } else {
-                    Column {
-                        voices.forEach { v ->
-                            ListItem(
-                                headlineContent = { Text(v.name) },
-                                supportingContent = {
-                                    if (v.id == currentVoiceId) Text("当前使用", color = ChAccent, fontSize = 11.sp)
-                                },
-                                modifier = Modifier.clickable {
-                                    val row = current
-                                    if (row != null) {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) { db.updateChatVoice(row.id, v.id) }
-                                            val fresh = withContext(Dispatchers.IO) { db.chatById(row.id) }
-                                            if (fresh != null) current = fresh
-                                        }
-                                    }
-                                    showVoicePicker = false
-                                }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { showVoicePicker = false }) { Text("关闭") } }
-        )
-    }
-
-    // 新建对话时的世界书选择（可多选）
-
-
-    // 世界书选择
-    if (showLorePicker) {
-        var books by remember { mutableStateOf(listOf<Lorebook>()) }
-        LaunchedEffect(Unit) { books = withContext(Dispatchers.IO) { db.listLorebooks() } }
-        AlertDialog(
-            onDismissRequest = { showLorePicker = false },
-            containerColor = AppColors.card,
-            titleContentColor = AppColors.text,
-            textContentColor = AppColors.text,
-            title = { Text("世界书") },
-            text = {
-                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                    Text(
-                        "绑定的集锦会拼进系统提示词，只对当前会话生效。",
-                        color = AppColors.muted, fontSize = 11.sp
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    if (books.isEmpty()) {
-                        Text("还没有世界书，去「角色卡/世界书」页新建。", color = AppColors.muted, fontSize = 12.sp)
-                    }
-                    ListItem(
-                        headlineContent = { Text("不使用世界书", color = if (current?.lorebookId == null) AppColors.accent else AppColors.text) },
-                        modifier = Modifier.clickable {
-                            scope.launch {
-                                val row = current
-                                if (row != null) {
-                                    withContext(Dispatchers.IO) { db.setChatLorebook(row.id, null) }
-                                    current = row.copy(lorebookId = null)
-                                    currentLoreName = null
-                                }
-                                showLorePicker = false
-                            }
-                        }
-                    )
-                    books.forEach { b ->
-                        ListItem(
-                            headlineContent = {
-                                Text(b.name, color = if (current?.lorebookId == b.id) AppColors.accent else AppColors.text)
-                            },
-                            modifier = Modifier.clickable {
-                                scope.launch {
-                                    val row = current
-                                    if (row != null) {
-                                        withContext(Dispatchers.IO) { db.setChatLorebook(row.id, b.id) }
-                                        current = row.copy(lorebookId = b.id)
-                                        currentLoreName = b.name
-                                    }
-                                    showLorePicker = false
-                                }
-                            }
-                        )
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { showLorePicker = false }) { Text("关闭") } }
-        )
-    }
-
-    // 聊天背景（每个会话单独）
     if (showBgDialog) {
         AlertDialog(
             onDismissRequest = { showBgDialog = false },
@@ -2608,7 +2111,7 @@ fun ChatScreen(
     }
 
     // 删除确认
-    deleteTarget?.let { m ->
+    deleteTarget?.takeIf { !sending }?.let { m ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除消息") },
@@ -2618,7 +2121,6 @@ fun ChatScreen(
                     TextButton(onClick = {
                         scope.launch {
                             withContext(Dispatchers.IO) {
-                                deleteAttachFiles(listOf(m))
                                 db.deleteMessage(m.id)
                                 db.log("delete", m.id, null, "only")
                             }
@@ -2631,9 +2133,7 @@ fun ChatScreen(
                             scope.launch {
                                 withContext(Dispatchers.IO) {
                                     // P2-1：只删树中后代，同问题的其它回答保留
-                                    val victims = db.messages(m.chatId, 10000)
-                                    val tree = runCatching { db.deleteMessageTree(m.chatId, m.id) }.getOrDefault(0)
-                                    if (tree > 0) deleteAttachFiles(victims.filter { true })
+                                    val tree = db.deleteMessageTree(m.chatId, m.id)
                                     db.log("delete", m.id, null, "tree=$tree")
                                 }
                                 deleteTarget = null
@@ -2681,7 +2181,7 @@ fun ChatScreen(
     }
 
     // 编辑
-    editTarget?.let { m ->
+    editTarget?.takeIf { !sending }?.let { m ->
         var text by remember(m.id) { mutableStateOf(m.content) }
         AlertDialog(
             onDismissRequest = { editTarget = null },

@@ -537,10 +537,21 @@ private fun KbScreen(db: Db, kb: Kb, tts: TtsPlayer, amb: AmbienceEngine, onBack
                                 val emb = withContext(Dispatchers.Default) { EmbedderHolder.get(context).embed(q) }
                                 val found = withContext(Dispatchers.IO) { Hybrid.search(db, kb.id, q, emb, kb.topK) }
                                 hits = found
-                                val cfg = Llm.loadConfig(db)
-                                if (cfg != null && found.isNotEmpty()) {
-                                    val r = withContext(Dispatchers.IO) { Llm.answer(cfg, q, found) }
-                                    answer = r.getOrElse { "（生成失败：${it.message}）" }
+                                if (found.isNotEmpty()) {
+                                    val selection = ModelPrefs.chatSel(db)
+                                    val cfg = Llm.loadConfig(db)
+                                    answer = withContext(Dispatchers.IO) {
+                                        if (ModelPrefs.isCloud(selection)) {
+                                            requireNotNull(cfg) { "所选云端模型无效" }
+                                            Llm.answer(cfg, q, found).getOrThrow()
+                                        } else {
+                                            val model = requireNotNull(ModelPrefs.localModel(selection))
+                                            val passages = ContextBuilder.hits(found, 220, 1600, 2).joinToString("\n\n") { it.text }
+                                            LocalLlm.chat(context, "只能依据给定资料回答，资料不足时明确说明。", emptyList(),
+                                                passages + "\n\n问题：" + q, modelFile = Catalog.file(context, model),
+                                                params = GenParamsStore.global(db)).getOrThrow()
+                                        }
+                                    }
                                 }
                             } catch (t: Throwable) {
                                 error = t.message

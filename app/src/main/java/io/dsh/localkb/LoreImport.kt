@@ -22,6 +22,10 @@ object LoreImport {
         val constant: Boolean,
         val disabled: Boolean,
         val order: Int,
+        val keys2: String? = null,
+        val selective: Boolean = false,
+        val caseSensitive: Boolean = false,
+        val scanDepth: Int = 0,
     )
 
     data class Parsed(val bookName: String?, val entries: List<ParsedEntry>)
@@ -58,7 +62,7 @@ object LoreImport {
                 val content = o.optString("content").trim()
                 if (content.isEmpty()) continue
                 val keys = ArrayList<String>()
-                val k = o.opt("key")
+                val k = o.opt("key") ?: o.opt("keys")
                 when (k) {
                     is JSONArray -> for (j in 0 until k.length()) k.optString(j).trim().takeIf { it.isNotEmpty() }?.let { keys.add(it) }
                     is String -> k.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { keys.add(it) }
@@ -72,7 +76,11 @@ object LoreImport {
                         content = content,
                         keys = keys.distinct(),
                         constant = o.optBoolean("constant", false),
-                        disabled = o.optBoolean("disable", false),
+                        disabled = o.optBoolean("disable", false) || !o.optBoolean("enabled", true),
+                        keys2 = (o.optJSONArray("keysecondary") ?: o.optJSONArray("secondary_keys"))?.let { a -> (0 until a.length()).map { a.optString(it) }.joinToString("，") },
+                        selective = o.optBoolean("selective", false),
+                        caseSensitive = o.optBoolean("case_sensitive", false),
+                        scanDepth = o.optInt("scan_depth", 0).coerceIn(0, 200),
                         order = o.optInt("displayIndex", o.optInt("order", i)),
                     )
                 )
@@ -117,7 +125,9 @@ object LoreImport {
             runCatching {
                 db.addLoreEntry(
                     bookId, e.title, e.content, mode,
-                    if (mode == MODE_KEYWORD) e.keys.joinToString("，") else null
+                    if (mode == MODE_KEYWORD) e.keys.joinToString("，") else null,
+                    keys2 = e.keys2, selective = e.selective, caseSensitive = e.caseSensitive,
+                    scanDepth = e.scanDepth, enabled = !e.disabled
                 )
             }.onSuccess { n++ }
         }
@@ -165,9 +175,9 @@ object LoreImport {
                     e.content,
                     mode = mode,
                     keys = if (mode == MODE_KEYWORD) e.keys.joinToString("，") else null,
+                    keys2 = e.keys2, selective = e.selective, caseSensitive = e.caseSensitive,
+                    scanDepth = e.scanDepth, enabled = !e.disabled,
                 )
-                if (e.disabled) db.updateLoreEntry(id, e.title, e.content, false, mode,
-                    if (mode == MODE_KEYWORD) e.keys.joinToString("，") else null, null)
                 imported++
             }.onFailure { skipped++ }
         }

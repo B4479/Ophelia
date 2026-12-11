@@ -6,7 +6,7 @@ import org.json.JSONObject
 /**
  * ST 风格生成参数：每个会话可单独覆盖，默认跟随全局。
  * 云端生效：temperature / top_p / max_tokens / stop / frequency_penalty / presence_penalty
- * 本地生效：temperature / top_p / max_tokens（llama.cpp 当前只接了这几项）
+ * 本地生效：temperature / top_p / top_k / max_tokens / rep_penalty / stop
  */
 data class GenParams(
     val temperature: Double = 0.85,

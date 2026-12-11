@@ -77,16 +77,17 @@ object LongMemory {
         userText: String,
         reply: String,
     ) {
+        val revision = db.chatRevision(chatId)
         runCatching {
             val text = "问：$userText\n答：$reply"
             val emb = embed(context, userText).v
-            db.addTurnMemory(chatId, messageId, text, emb)
+            db.addTurnMemory(chatId, messageId, text, emb, revision)
         }
     }
 
     // ---------- 召回 ----------
 
-    fun recall(context: Context, db: Db, chatId: Long, query: String): List<Hit> {
+    fun recall(context: Context, db: Db, chatId: Long, query: String, allowedIds: Set<Long>? = null): List<Hit> {
         val rows = runCatching { db.listTurnMemories(chatId, 600) }.getOrDefault(emptyList())
         if (rows.isEmpty()) return emptyList()
         val q = embed(context, query)
@@ -94,7 +95,7 @@ object LongMemory {
         val minScore = if (q.onnx) MIN_SCORE else HASH_MIN_SCORE
         val recentIds = runCatching { db.recentMessageIds(chatId, EXCLUDE_RECENT_MSGS) }.getOrDefault(emptySet())
         return rows.asSequence()
-            .filter { it.messageId !in recentIds }
+            .filter { it.messageId !in recentIds && (allowedIds == null || it.messageId in allowedIds) }
             .map { Hit(it.messageId, it.text, cosine(qv, it.emb)) }
             .filter { it.score >= minScore }
             .sortedByDescending { it.score }

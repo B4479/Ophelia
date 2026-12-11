@@ -21,6 +21,10 @@ import argparse
 import os
 import sys
 import zipfile
+import tempfile
+import shutil
+import stat
+from pathlib import Path
 
 REQUIRED_ONNX = [
     "t2s_encoder_fp32.onnx",
@@ -48,7 +52,10 @@ def check_dir(root: str, check_onnx: bool) -> list[str]:
     meta_path = os.path.join(root, "meta.properties")
     if not os.path.isfile(meta_path):
         return [f"缺少 meta.properties: {root}"]
-    meta = read_meta(meta_path)
+    try:
+        meta = read_meta(meta_path)
+    except (OSError, UnicodeError) as exc:
+        return [f"meta.properties 无法读取: {exc}"]
 
     for f in REQUIRED_ONNX:
         p = os.path.join(root, f)
@@ -76,6 +83,13 @@ def check_dir(root: str, check_onnx: bool) -> list[str]:
         seq_len = int(meta["ref_seq_len"])
         bert_dim = int(meta["ref_bert_dim"])
         ssl_len = int(meta["ssl_len"])
+        if min(seq_len, bert_dim, ssl_len) <= 0:
+            errs.append("特征维度必须为正整数")
+        if vtype != "v2pp":
+            audio_len = int(meta["ref_audio_len"])
+            audio_path = os.path.join(root, "ref/ref_audio.f32")
+            if audio_len <= 0 or (os.path.isfile(audio_path) and os.path.getsize(audio_path) != audio_len * 4):
+                errs.append("ref_audio.f32 与 ref_audio_len 不一致")
         p = os.path.join(root, "ref/ref_seq.i64")
         if os.path.isfile(p) and os.path.getsize(p) != seq_len * 8:
             errs.append(f"ref_seq.i64 大小 {os.path.getsize(p)} != ref_seq_len({seq_len})*8")
@@ -94,7 +108,7 @@ def check_dir(root: str, check_onnx: bool) -> list[str]:
         try:
             import onnxruntime as ort
         except ImportError:
-            print("[warn] 未安装 onnxruntime，跳过 ONNX 加载检查（pip install onnxruntime）")
+            errs.append("未安装 onnxruntime，无法完成 ONNX 检查；仅检查结构请显式使用 --no-onnx")
             ort = None
         if ort is not None:
             for f in REQUIRED_ONNX:
@@ -111,48 +125,38 @@ def check_dir(root: str, check_onnx: bool) -> list[str]:
 
 
 def check_zip(path: str, check_onnx: bool) -> list[str]:
-    errs: list[str] = []
+    # ZIP 与目录使用同一套验收逻辑；解压前限制大小并拒绝危险路径。
     try:
-        z = zipfile.ZipFile(path)
-    except zipfile.BadZipFile as e:
-        return [f"不是合法 zip: {e}"]
-
-    bad = z.testzip()
-    if bad:
-        errs.append(f"zip 内文件损坏: {bad}")
-
-    names = z.namelist()
-    meta_entries = [n for n in names if n.endswith("meta.properties")]
-    if not meta_entries:
-        return errs + ["压缩包里没有 meta.properties"]
-    prefix = os.path.dirname(meta_entries[0])
-    prefix = (prefix + "/") if prefix else ""
-
-    def has(rel: str) -> bool:
-        return prefix + rel in names
-
-    meta = {}
-    with z.open(meta_entries[0]) as f:
-        for line in f.read().decode("utf-8", "ignore").splitlines():
-            if "=" in line and not line.strip().startswith("#"):
-                k, v = line.split("=", 1)
-                meta[k.strip()] = v.strip()
-
-    for f in REQUIRED_ONNX:
-        if not has(f):
-            errs.append(f"缺少: {f}")
-    for f in REQUIRED_REF:
-        if not has(f):
-            errs.append(f"缺少: {f}")
-    vtype = meta.get("type", "v2")
-    if vtype == "v2pp":
-        for f in ("ref/ge.f32", "ref/ge_adv.f32"):
-            if not has(f):
-                errs.append(f"v2pp 包缺少: {f}")
-    else:
-        if not has("ref/ref_audio.f32"):
-            errs.append("v2 包缺少: ref/ref_audio.f32")
-    return errs
+        with zipfile.ZipFile(path) as archive, tempfile.TemporaryDirectory(prefix="voice-check-") as tmp:
+            entries = archive.infolist()
+            if len(entries) > 10000 or sum(e.file_size for e in entries) > 8 * 1024**3:
+                return ["压缩包超过文件数或 8 GiB 解压限制"]
+            root = Path(tmp).resolve()
+            seen = set()
+            metas = []
+            for entry in entries:
+                name = entry.filename.replace("\\", "/")
+                dest = (root / name).resolve()
+                if dest == root or root not in dest.parents or name.startswith("/") or ":" in name:
+                    return [f"不安全的压缩包路径: {name}"]
+                if stat.S_ISLNK(entry.external_attr >> 16):
+                    return [f"不支持符号链接: {name}"]
+                if str(dest).casefold() in seen:
+                    return [f"重复的压缩包路径: {name}"]
+                seen.add(str(dest).casefold())
+                if entry.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(entry) as source, dest.open("wb") as target:
+                    shutil.copyfileobj(source, target, 1024 * 1024)
+                if dest.name == "meta.properties":
+                    metas.append(dest.parent)
+            if len(metas) != 1:
+                return ["压缩包必须包含且只包含一个 meta.properties"]
+            return check_dir(str(metas[0]), check_onnx)
+    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
+        return [f"压缩包校验失败: {exc}"]
 
 
 def main(argv=None) -> int:

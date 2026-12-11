@@ -43,16 +43,64 @@ object Extract {
     }
 
     fun extract(context: Context, file: File, kind: String): List<Pair<Int, String>> {
+        require(kind == "pdf" || file.length() <= 64L * 1024 * 1024) { "该格式单文件不能超过 64 MiB" }
         return when (kind) {
-            "pdf" -> PdfImport.extractFile(context, file).getOrThrow()
-            "epub" -> epub(file)
+            "pdf" -> buildList { forEachPage(context, file, kind) { _, page, text -> add(page to text) } }
+            "epub" -> DocumentFormats.epub(file)
             "docx" -> docx(file)
             "pptx" -> pptx(file)
-            "xlsx" -> xlsx(file)
-            "rtf" -> rtf(file)
+            "xlsx" -> DocumentFormats.xlsx(file)
+            "rtf" -> blocks(RtfText.decode(file.readBytes()))
             "image" -> ocrImage(context, file)
             "csv" -> csv(file)
             else -> text(file)
+        }
+    }
+
+    /** 页级回调：PDF 只处理未提交页，文字层不足的页面单独 OCR。 */
+    fun forEachPage(
+        context: Context, file: File, kind: String, fromPage: Int = 1,
+        cancelled: () -> Boolean = { false }, onPage: (Int, Int, String) -> Unit,
+    ) {
+        if (kind != "pdf") {
+            val pages = extract(context, file, kind)
+            val total = pages.maxOfOrNull { it.first } ?: 0
+            for ((page, text) in pages) {
+                if (cancelled()) throw kotlinx.coroutines.CancellationException()
+                if (page >= fromPage) onPage(total, page, text)
+            }
+            return
+        }
+        com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(context.applicationContext)
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(file,
+            com.tom_roush.pdfbox.io.MemoryUsageSetting.setupMixed(32L * 1024 * 1024).setTempDir(context.cacheDir)
+        ).use { document ->
+            val stripper = com.tom_roush.pdfbox.text.PDFTextStripper()
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    for (pageNo in fromPage.coerceAtLeast(1)..document.numberOfPages) {
+                        if (cancelled()) throw kotlinx.coroutines.CancellationException()
+                        stripper.startPage = pageNo
+                        stripper.endPage = pageNo
+                        var text = stripper.getText(document)
+                        if (text.count { it.isLetterOrDigit() } < 20) {
+                            renderer.openPage(pageNo - 1).use { page ->
+                                val width = 1400
+                                val height = (width * page.height.toDouble() / page.width).toInt().coerceIn(1, 8000)
+                                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                                try {
+                                    bitmap.eraseColor(android.graphics.Color.WHITE)
+                                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    val recognized = ocrBitmap(bitmap)
+                                    if (recognized.isNotBlank()) text = recognized
+                                } finally { bitmap.recycle() }
+                            }
+                        }
+                        if (cancelled()) throw kotlinx.coroutines.CancellationException()
+                        onPage(document.numberOfPages, pageNo, text)
+                    }
+                }
+            }
         }
     }
 
@@ -125,7 +173,7 @@ object Extract {
     private fun docx(file: File): List<Pair<Int, String>> {
         ZipFile(file).use { zip ->
             val entry = zip.getEntry("word/document.xml") ?: return emptyList()
-            val xml = zip.getInputStream(entry).use { it.readBytes() }.toString(Charsets.UTF_8)
+            val xml = BoundedZip.read(zip, entry).toString(Charsets.UTF_8)
             return blocks(stripXml(xml))
         }
     }
@@ -137,80 +185,12 @@ object Extract {
                 .sortedBy { Regex("\\d+").find(it.name)?.value?.toIntOrNull() ?: 0 }
             val out = ArrayList<Pair<Int, String>>()
             slides.forEachIndexed { i, e ->
-                val xml = zip.getInputStream(e).use { it.readBytes() }.toString(Charsets.UTF_8)
+                val xml = BoundedZip.read(zip, e).toString(Charsets.UTF_8)
                 val t = stripXml(xml)
                 if (t.isNotBlank()) out.add((i + 1) to t)
             }
             return out
         }
-    }
-
-    private fun xlsx(file: File): List<Pair<Int, String>> {
-        ZipFile(file).use { zip ->
-            val out = ArrayList<Pair<Int, String>>()
-            var idx = 1
-            val entries = zip.entries().toList()
-                .filter { it.name.startsWith("xl/") && it.name.endsWith(".xml") }
-                .sortedBy { it.name }
-            for (e in entries) {
-                val xml = runCatching { zip.getInputStream(e).use { it.readBytes() }.toString(Charsets.UTF_8) }
-                    .getOrDefault("")
-                val t = stripXml(xml)
-                if (t.isNotBlank()) out.add(idx++ to t)
-            }
-            return out
-        }
-    }
-
-    private fun epub(file: File): List<Pair<Int, String>> {
-        ZipFile(file).use { zip ->
-            // container.xml -> opf
-            val container = zip.getEntry("META-INF/container.xml")?.let {
-                zip.getInputStream(it).use { s -> s.readBytes() }.toString(Charsets.UTF_8)
-            }.orEmpty()
-            val opfPath = Regex("full-path=\"([^\"]+)\"").find(container)?.groupValues?.get(1)
-                ?: zip.entries().toList().firstOrNull { it.name.endsWith(".opf") }?.name
-                ?: return emptyList()
-            val opf = zip.getEntry(opfPath)?.let {
-                zip.getInputStream(it).use { s -> s.readBytes() }.toString(Charsets.UTF_8)
-            } ?: return emptyList()
-            val base = opfPath.substringBeforeLast('/', "")
-            val manifest = HashMap<String, String>()
-            Regex("<item\\b[^>]*>").findAll(opf).forEach { m ->
-                val tag = m.value
-                val id = Regex("id=\"([^\"]+)\"").find(tag)?.groupValues?.get(1)
-                val href = Regex("href=\"([^\"]+)\"").find(tag)?.groupValues?.get(1)
-                if (id != null && href != null) manifest[id] = href
-            }
-            val order = Regex("<itemref\\b[^>]*idref=\"([^\"]+)\"").findAll(opf).mapNotNull { it.groupValues.getOrNull(1) }.toList()
-            val out = ArrayList<Pair<Int, String>>()
-            var idx = 1
-            val hrefs = order.mapNotNull { manifest[it] }.ifEmpty { manifest.values.toList() }
-            for (href in hrefs) {
-                val path = if (base.isEmpty()) href else "$base/$href"
-                val cleanPath = path.replace("\\", "/").replace("./", "")
-                val e = zip.getEntry(cleanPath) ?: zip.getEntry(href) ?: continue
-                val html = zip.getInputStream(e).use { it.readBytes() }.toString(Charsets.UTF_8)
-                val title = Regex("(?i)<title>(.*?)</title>").find(html)?.groupValues?.get(1)?.trim()
-                val body = stripXml(
-                    html.replace(Regex("(?is)<script.*?</script>"), " ")
-                        .replace(Regex("(?is)<style.*?</style>"), " ")
-                )
-                if (body.isBlank()) continue
-                val text = if (!title.isNullOrBlank()) "【$title】\n$body" else body
-                out.add(idx++ to text)
-            }
-            return out
-        }
-    }
-
-    private fun rtf(file: File): List<Pair<Int, String>> {
-        var s = decode(file.readBytes())
-        s = s.replace(Regex("\\\\'[0-9a-fA-F]{2}"), "")
-            .replace(Regex("\\\\[a-zA-Z]+-?\\d* ?"), " ")
-            .replace(Regex("[{}]"), " ")
-            .replace(Regex("\\s{2,}"), " ")
-        return blocks(s)
     }
 
     // ---------------- OCR ----------------
@@ -219,44 +199,19 @@ object Extract {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
 
-    private fun ocrBitmap(bmp: Bitmap): String = runCatching {
+    private fun ocrBitmap(bmp: Bitmap): String {
         val image = InputImage.fromBitmap(bmp, 0)
-        Tasks.await(recognizer.process(image)).text
-    }.getOrDefault("")
-
-    private fun ocrImage(context: Context, file: File): List<Pair<Int, String>> {
-        val bmp = android.graphics.BitmapFactory.decodeFile(file.absolutePath) ?: return emptyList()
-        val scale = 1600f / maxOf(1, bmp.width)
-        val scaled = if (scale > 1f) {
-            Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true)
-        } else bmp
-        val text = ocrBitmap(scaled)
-        return if (text.isBlank()) emptyList() else listOf(1 to text)
+        return Tasks.await(recognizer.process(image)).text
     }
 
-    /** 扫描版 PDF：逐页渲染后 OCR。 */
-    fun ocrPdf(context: Context, file: File, fromPage: Int = 1): List<Pair<Int, String>> {
-        val out = ArrayList<Pair<Int, String>>()
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            PdfRenderer(pfd).use { renderer ->
-                val start = (fromPage - 1).coerceIn(0, maxOf(0, renderer.pageCount - 1))
-                for (i in start until renderer.pageCount) {
-                    val page = renderer.openPage(i)
-                    try {
-                        val w = 1400
-                        val h = (w * page.height / page.width.toFloat()).toInt().coerceAtLeast(1)
-                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                        bmp.eraseColor(android.graphics.Color.WHITE)
-                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        val text = ocrBitmap(bmp)
-                        bmp.recycle()
-                        if (text.isNotBlank()) out.add((i + 1) to text)
-                    } finally {
-                        page.close()
-                    }
-                }
-            }
-        }
-        return out
+    private fun ocrImage(context: Context, file: File): List<Pair<Int, String>> {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        require(bounds.outWidth > 0 && bounds.outHeight > 0) { "图片无法读取" }
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+        val bitmap = requireNotNull(android.graphics.BitmapFactory.decodeFile(file.absolutePath,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }))
+        return try { listOf(1 to ocrBitmap(bitmap)) } finally { bitmap.recycle() }
     }
 }

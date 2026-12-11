@@ -1,6 +1,6 @@
 # Ophelia
 
-本地优先的 Android AI 知识库：资料不出手机，回答带页码引用，语音也能离线。
+本地优先的 Android AI 知识库：本地模型模式在手机内处理资料；主动选择云端模型时，会向所选接口发送相关问题、历史、资料片段或图片。回答带来源引用，语音可离线。
 
 ## 功能
 
@@ -18,20 +18,19 @@
 
 ## 构建
 
-需要 JDK 17、Android SDK 35、NDK 26.3、Gradle 8.7。
-
-打包后建议再做一次 16 KB 对齐（签名会失效，需重签）：
+需要 JDK 17、Python 3.11+、Android SDK 35、Build Tools 35.0.0、NDK 26.3.11579264、CMake 3.22.1。Gradle 8.7 由 Wrapper 获取并校验。
 
 ```bash
-python tools/align16k.py --in app-release.apk --out aligned.apk   --keystore <ks.jks> --alias <alias> --storepass <pwd>
+git clone https://github.com/B4479/Ophelia
+cd Ophelia
+python tools/fetch_native.py
+# 配置 ANDROID_HOME 或 local.properties 中的 sdk.dir
+./gradlew :app:testDebugUnitTest :app:assembleRelease
+python -m unittest discover -s tests -v
+python tools/verify_apk.py app/build/outputs/apk/release/app-release-unsigned.apk
 ```
 
-```bash
-git clone https://github.com/B4479/Ophelia && cd Ophelia
-git clone https://github.com/ggml-org/llama.cpp app/src/main/cpp/llama.cpp   # 体积原因不入库
-echo "sdk.dir=/path/to/Android/sdk" > local.properties
-gradle assembleDebug
-```
+Windows 使用 `gradlew.bat`。原生依赖固定在 `native-dependency.properties` 指定提交，不能直接使用最新 llama.cpp。正式签名可用本机 `keystore.properties`，其文件与私钥均不入库。参见 [发布说明](CHANGELOG.md) 和 [发布维护](docs/RELEASING.md)。
 
 ## 模型与音色
 
@@ -41,9 +40,9 @@ gradle assembleDebug
 ## 限制
 
 - 仅 Android 10+ / arm64-v8a
-- 本地模型实测范围 0.6B–2B；识图约 10–15 秒/张
-- 无自动化测试，仅在小米 17 Pro Max（Android 15）真机验证
-- 仓库不含模型权重、音色包、角色素材与 API Key
+- 本地模型性能取决于手机内存、CPU 和所用模型，本版未重新测量性能
+- v0.3.3 有 25 项自动回归测试；本版本尚未进行真机端到端验收
+- 仓库包含内置 BGE 向量模型和 TTS 词表；对话/视觉模型、音色包、用户角色素材与 API Key 另行配置
 
 ## 兼容格式
 

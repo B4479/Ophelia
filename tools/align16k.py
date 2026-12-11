@@ -52,9 +52,13 @@ def find_tool(name: str) -> str:
     return candidates[0]
 
 
-def run(cmd: list[str]) -> None:
-    print("$", " ".join(cmd))
-    r = subprocess.run(cmd)
+def run(cmd: list[str], env: dict[str, str] | None = None) -> None:
+    printable = list(cmd)
+    for i, arg in enumerate(printable[:-1]):
+        if arg in ("--ks-pass", "--key-pass"):
+            printable[i + 1] = "<redacted>"
+    print("$", " ".join(printable))
+    r = subprocess.run(cmd, env=env)
     if r.returncode != 0:
         raise SystemExit(f"命令失败（{r.returncode}）: {cmd[0]}")
 
@@ -75,18 +79,28 @@ def main(argv=None) -> int:
     ap.add_argument("--out", dest="dst", required=True, help="输出 APK")
     ap.add_argument("--keystore", required=True)
     ap.add_argument("--alias", required=True)
-    ap.add_argument("--storepass", required=True)
+    ap.add_argument("--storepass", default=None, help="兼容参数；建议使用 --storepass-env")
+    ap.add_argument("--storepass-env", default="OPHELIA_STOREPASS")
+    ap.add_argument("--keypass-env", default="OPHELIA_KEYPASS")
     ap.add_argument("--keypass", default=None)
     ap.add_argument("--min-sdk", default="29")
     args = ap.parse_args(argv)
 
     if not os.path.isfile(args.src):
         raise SystemExit(f"输入不存在: {args.src}")
+    storepass = args.storepass or os.environ.get(args.storepass_env)
+    keypass = args.keypass or os.environ.get(args.keypass_env) or storepass
+    if not storepass:
+        raise SystemExit("请通过 --storepass-env 指定密码环境变量")
+    sign_env = os.environ.copy()
+    sign_env["OPHELIA_SIGN_STOREPASS"] = storepass
+    sign_env["OPHELIA_SIGN_KEYPASS"] = keypass
 
     zipalign = find_tool("zipalign")
     apksigner = find_tool("apksigner")
 
     aligned = args.dst + ".aligned"
+    os.makedirs(os.path.dirname(os.path.abspath(args.dst)), exist_ok=True)
     print("[1/3] zipalign -P 16")
     run([zipalign, "-P", "16", "-f", "4", args.src, aligned])
 
@@ -96,20 +110,20 @@ def main(argv=None) -> int:
         apksigner, "sign",
         "--ks", args.keystore,
         "--ks-key-alias", args.alias,
-        "--ks-pass", f"pass:{args.storepass}",
-        "--key-pass", f"pass:{args.keypass or args.storepass}",
+        "--ks-pass", "env:OPHELIA_SIGN_STOREPASS",
+        "--key-pass", "env:OPHELIA_SIGN_KEYPASS",
         "--min-sdk-version", args.min_sdk,
         "--out", args.dst,
         aligned,
     ]
-    run(sign_cmd)
+    run(sign_cmd, env=sign_env)
     os.remove(aligned)
 
     print("[3/3] 校验")
     run([apksigner, "verify", "--print-certs", args.dst])
     if not check_zip_alignment(zipalign, args.dst):
         raise SystemExit("zip 内 .so 仍未 16KB 对齐")
-    print("OK：ELF（构建期）+ zip（本次）双 16KB 对齐")
+    print("OK：签名与 ZIP 16KB 对齐通过；ELF LOAD 段须另行验证")
     return 0
 
 

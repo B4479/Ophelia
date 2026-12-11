@@ -37,7 +37,7 @@
 
 ## 不包含的内容
 
-- **模型权重**：Qwen / GLM / DeepSeek / Gemma / Qwen2-VL / bge 等按各自仓库许可使用，不随本仓库分发
+- **模型权重**：Qwen / GLM / DeepSeek / Gemma / Qwen2-VL 等对话和视觉权重不随仓库分发；BGE 向量模型随 assets 分发，遵循上表所列许可
 - **音色包**：`.pth` / `.ckpt` / 转换后的 ONNX 声音包均不在仓库内，版权归各自训练者/权利方
 - **角色素材**：角色卡、立绘、语音样本的版权归原作品权利方
 - **密钥与签名**：不含任何 API Key、`keystore`、`*.jks`

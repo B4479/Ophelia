@@ -40,6 +40,8 @@ object LocalLlm {
         maxTokens: Int,
         temp: Float,
         topP: Float,
+        topK: Int,
+        repPenalty: Float,
         sink: TokenSink?,
         stops: Array<String>,
     ): String
@@ -219,6 +221,7 @@ object LocalLlm {
     /**
      * 本地对话。onToken 会在生成过程中被反复调用（在调用线程上），可用于流式显示。
      */
+    @Synchronized
     fun chat(
         context: Context,
         system: String,
@@ -227,8 +230,13 @@ object LocalLlm {
         maxTokens: Int = 256,
         temperature: Float = 0.8f,
         modelFile: java.io.File? = null,
+        params: GenParams? = null,
+        cancelled: () -> Boolean = { false },
         onToken: ((String) -> Boolean)? = null,
     ): Result<String> {
+        if (cancelled()) return Result.failure(java.util.concurrent.CancellationException("已停止生成"))
+        val effective = params ?: GenParams(maxTokens = maxTokens, temperature = temperature.toDouble())
+        val tokenLimit = effective.maxTokens.coerceIn(1, N_CTX / 2)
         val file = modelFile ?: LocalModels.file(context, LocalModels.chat(context))
         if (!file.isFile) return Result.failure(IllegalStateException("本地对话模型未安装"))
         if (!isReady() || loadedPath != file.absolutePath) {
@@ -237,23 +245,23 @@ object LocalLlm {
                 return Result.failure(IllegalStateException("本地模型加载失败"))
             }
         }
-        val prompt = buildPrompt(system, history, user, maxTokens)
-        val sink = onToken?.let { cb ->
-            object : TokenSink {
-                override fun onToken(text: String): Boolean = cb(text)
-            }
+        if (cancelled()) return Result.failure(java.util.concurrent.CancellationException("已停止生成"))
+        val extraStops = (templateStops.toList() + effective.stop).filter { it.isNotEmpty() }.distinct().toTypedArray()
+        val prompt = buildPrompt(system, history, user, tokenLimit)
+        val sink = object : TokenSink {
+            override fun onToken(text: String): Boolean = !cancelled() && (onToken?.invoke(text) ?: true)
         }
         val t0 = System.currentTimeMillis()
         val out = runCatching {
-            nativeGenerate(handle, prompt, maxTokens, temperature, 0.9f, sink, templateStops)
+            nativeGenerate(handle, prompt, tokenLimit, effective.temperature.toFloat(), effective.topP.toFloat(), effective.topK, effective.repPenalty.toFloat(), sink, extraStops)
         }.getOrDefault("")
 
         // native 返回空：可能是提示词超长（已被拒绝）或解码失败，缩减历史重试一次
-        if (out.isBlank()) {
+        if (out.isBlank() && !cancelled()) {
             Log.w("LocalLlm", "empty output, retrying with half history")
-            val retryPrompt = buildPrompt(system, history.dropLast(history.size / 2 + 1), user, maxTokens)
+            val retryPrompt = buildPrompt(system, history.takeLast(history.size / 2), user, tokenLimit)
             val second = runCatching {
-                nativeGenerate(handle, retryPrompt, maxTokens, temperature, 0.9f, sink, templateStops)
+                nativeGenerate(handle, retryPrompt, tokenLimit, effective.temperature.toFloat(), effective.topP.toFloat(), effective.topK, effective.repPenalty.toFloat(), sink, extraStops)
             }.getOrDefault("")
             val elapsed = System.currentTimeMillis() - t0
             Log.i("LocalLlm", "retry generated ${second.length} chars in ${elapsed}ms")

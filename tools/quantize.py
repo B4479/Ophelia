@@ -17,6 +17,8 @@ import argparse
 import os
 import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 
 def fuse(src: str, dst: str) -> int:
@@ -62,15 +64,35 @@ def fuse(src: str, dst: str) -> int:
     return fused
 
 
+def validate_paths(src: str, dst: str) -> tuple[Path, Path]:
+    source, target = Path(src).resolve(), Path(dst).resolve()
+    if source == target or source in target.parents or target in source.parents:
+        raise ValueError("源目录与输出目录必须分离，不能相同或互相包含")
+    if not source.is_dir():
+        raise ValueError(f"源目录不存在: {source}")
+    if target.exists():
+        raise FileExistsError(f"输出目录已存在，请选择新目录: {target}")
+    return source, target
+
+
 def quantize(src: str, dst: str, do_vits: bool = False) -> None:
+    source, target = validate_paths(src, dst)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # 任何失败都只清理自己创建的暂存目录，源文件和既有输出保持完整。
+    with tempfile.TemporaryDirectory(prefix=".quantize-", dir=target.parent) as staging:
+        staged = Path(staging) / "voice"
+        shutil.copytree(source, staged)
+        _quantize_copy(str(staged), do_vits)
+        if target.exists():
+            raise FileExistsError(f"输出目录已存在: {target}")
+        staged.rename(target)
+
+
+def _quantize_copy(dst: str, do_vits: bool = False) -> None:
     try:
         from onnxruntime.quantization import quantize_dynamic, QuantType
     except ImportError:
         raise SystemExit("缺少 onnxruntime，请先 pip install -r requirements.txt")
-
-    if os.path.exists(dst):
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst)
 
     names = ["t2s_first_stage_decoder_fp32.onnx", "t2s_stage_decoder_fp32.onnx"]
     if do_vits:
@@ -106,7 +128,7 @@ def quantize(src: str, dst: str, do_vits: bool = False) -> None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="声音包 int8 量化")
     ap.add_argument("--src", required=True, help="fp32 声音包目录")
-    ap.add_argument("--dst", required=True, help="输出目录（会被覆盖）")
+    ap.add_argument("--dst", required=True, help="新的输出目录（不覆盖已有文件）")
     ap.add_argument("--vits", action="store_true", help="同时量化 vits（音质有损）")
     args = ap.parse_args(argv)
 

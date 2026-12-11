@@ -62,6 +62,7 @@ class GsvEngine(
     var lastStats: String = ""
         private set
 
+    @Synchronized
     fun load(): Boolean {
         try {
         val dir = voiceDir ?: return false
@@ -118,6 +119,7 @@ class GsvEngine(
         }
     }
 
+    @Synchronized
     fun synthesize(text: String, speed: Int): ShortArray {
         if (!loaded) return ShortArray(0)
         val t0 = System.currentTimeMillis()
@@ -143,6 +145,9 @@ class GsvEngine(
     }
 
     private fun synthesizeOne(text: String): ShortArray {
+        val owned = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<AutoCloseable, Boolean>())
+        fun release(resource: AutoCloseable) { if (owned.remove(resource)) resource.close() }
+        try {
         val fe = frontend ?: return ShortArray(0)
         val g2p = fe.g2p("." + text)
         val phones = g2p.phones
@@ -152,28 +157,28 @@ class GsvEngine(
         val textBert = FloatArray(phones.size * 1024)
         val env = env!!
 
-        val refSeqT = tensor1xN(refSeq, longArrayOf(1, refLen.toLong()))
-        val textSeqT = tensor1xN(textSeq, longArrayOf(1, textSeq.size.toLong()))
+        val refSeqT = tensor1xN(refSeq, longArrayOf(1, refLen.toLong())).also { owned.add(it) }
+        val textSeqT = tensor1xN(textSeq, longArrayOf(1, textSeq.size.toLong())).also { owned.add(it) }
         val refBertT = OnnxTensor.createTensor(
             env, FloatBuffer.wrap(refBert), longArrayOf(refLen.toLong(), 1024)
-        )
+        ).also { owned.add(it) }
         val textBertT = OnnxTensor.createTensor(
             env, FloatBuffer.wrap(textBert), longArrayOf(textSeq.size.toLong(), 1024)
-        )
+        ).also { owned.add(it) }
         val sslT = OnnxTensor.createTensor(
             env, FloatBuffer.wrap(ssl), longArrayOf(1, 768, sslLen.toLong())
-        )
+        ).also { owned.add(it) }
 
         val encOut = encoder!!.run(
             mapOf(
                 "ref_seq" to refSeqT, "text_seq" to textSeqT,
                 "ref_bert" to refBertT, "text_bert" to textBertT, "ssl_content" to sslT
             )
-        )
+        ).also { owned.add(it) }
         var x = encOut.get("x").orElseThrow() as OnnxTensor
         var prompts = encOut.get("prompts").orElseThrow() as OnnxTensor
 
-        var res = firstStage!!.run(mapOf("x" to x, "prompts" to prompts))
+        var res = firstStage!!.run(mapOf("x" to x, "prompts" to prompts)).also { owned.add(it) }
         var y = res.get("y").orElseThrow() as OnnxTensor
         var yEmb = res.get("y_emb").orElseThrow() as OnnxTensor
         val kv = arrayOfNulls<OnnxTensor>(N_LAYERS * 2)
@@ -192,7 +197,7 @@ class GsvEngine(
                 feed["past_k_layer_$l"] = kv[l * 2]!!
                 feed["past_v_layer_$l"] = kv[l * 2 + 1]!!
             }
-            res = stageDecoder!!.run(feed)
+            res = stageDecoder!!.run(feed).also { owned.add(it) }
             val newY = res.get("y").orElseThrow() as OnnxTensor
             val newEmb = res.get("y_emb").orElseThrow() as OnnxTensor
             val stopT = res.get("stop_condition_tensor").orElse(null) as? OnnxTensor
@@ -207,7 +212,7 @@ class GsvEngine(
                 kv[l * 2] = res.get("present_k_layer_$l").orElseThrow() as OnnxTensor
                 kv[l * 2 + 1] = res.get("present_v_layer_$l").orElseThrow() as OnnxTensor
             }
-            prev?.close()
+            prev?.let { release(it) }
             prev = res
             steps++
         }
@@ -222,38 +227,38 @@ class GsvEngine(
         val eosAt = semantic.indexOfFirst { it >= 1024 }
         if (eosAt >= 0) semantic = semantic.copyOfRange(0, eosAt)
         if (semantic.isEmpty()) {
-            prev?.close()
-            encOut.close()
-            refSeqT.close(); textSeqT.close(); refBertT.close(); textBertT.close(); sslT.close()
+            prev?.let { release(it) }
+            release(encOut)
+            release(refSeqT); release(textSeqT); release(refBertT); release(textBertT); release(sslT)
             return ShortArray(0)
         }
-        prev?.close()
-        encOut.close()
-        refSeqT.close(); textSeqT.close(); refBertT.close(); textBertT.close(); sslT.close()
+        prev?.let { release(it) }
+        release(encOut)
+        release(refSeqT); release(textSeqT); release(refBertT); release(textBertT); release(sslT)
 
         val feed = HashMap<String, OnnxTensor>()
-        feed["text_seq"] = tensor1xN(textSeq, longArrayOf(1, textSeq.size.toLong()))
+        feed["text_seq"] = tensor1xN(textSeq, longArrayOf(1, textSeq.size.toLong())).also { owned.add(it) }
         feed["pred_semantic"] = OnnxTensor.createTensor(
             env, LongBuffer.wrap(semantic), longArrayOf(1, 1, semantic.size.toLong())
-        )
+        ).also { owned.add(it) }
         if (isV2pp) {
             // v2ProPlus 的 vits 期望 [1, dim, 1]
-            feed["ge"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(ge!!), longArrayOf(1, ge!!.size.toLong(), 1))
+            feed["ge"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(ge!!), longArrayOf(1, ge!!.size.toLong(), 1)).also { owned.add(it) }
             feed["ge_advanced"] = OnnxTensor.createTensor(
                 env, FloatBuffer.wrap(geAdv!!), longArrayOf(1, geAdv!!.size.toLong(), 1)
-            )
+            ).also { owned.add(it) }
         } else {
             val ra = refAudio!!
-            feed["ref_audio"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(ra), longArrayOf(1, ra.size.toLong()))
+            feed["ref_audio"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(ra), longArrayOf(1, ra.size.toLong())).also { owned.add(it) }
         }
-        val vres = vits!!.run(feed)
+        val vres = vits!!.run(feed).also { owned.add(it) }
         val audioT = vres.get(0) as OnnxTensor
         val fb = audioT.floatBuffer
         val n = fb.remaining()
         val f = FloatArray(n)
         fb.get(f)
-        feed.values.forEach { it.close() }
-        vres.close()
+        feed.values.forEach { release(it) }
+        release(vres)
 
         val pcm = ShortArray(n)
         for (i in 0 until n) {
@@ -262,6 +267,7 @@ class GsvEngine(
             pcm[i] = (v * 32767f).toInt().toShort()
         }
         return pcm
+        } finally { owned.toList().asReversed().forEach { runCatching { it.close() } } }
     }
 
     private fun tensor1xN(a: LongArray, shape: LongArray): OnnxTensor =
@@ -301,6 +307,7 @@ class GsvEngine(
         return out
     }
 
+    @Synchronized
     fun close() {
         loaded = false
         encoder?.close(); firstStage?.close(); stageDecoder?.close(); vits?.close()

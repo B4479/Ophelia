@@ -58,6 +58,8 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
     var confirmDelete by remember { mutableStateOf<Pair<CloudModel?, Catalog.Model?>?>(null) }
     var tick by remember { mutableStateOf(0) }   // 刷新已安装状态
     val scope = rememberCoroutineScope()
+    val downloads = remember { java.util.concurrent.ConcurrentHashMap<String, StreamCanceller>() }
+    DisposableEffect(Unit) { onDispose { downloads.values.forEach { it.cancel() } } }
     val context = androidx.compose.ui.platform.LocalContext.current
 
     suspend fun reloadCloud() {
@@ -213,13 +215,16 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                 !installed -> {
                                     Button(
                                         onClick = {
+                                            val cancel = StreamCanceller()
+                                            downloads[m.id] = cancel
                                             installing = installing + m.id
                                             scope.launch {
                                                 val r = withContext(Dispatchers.IO) {
-                                                    Catalog.download(context, m) { p, text ->
+                                                    Catalog.download(context, m, cancel) { p, text ->
                                                         progress = progress + (m.id to (p to text))
                                                     }
                                                 }
+                                                downloads.remove(m.id)
                                                 installing = installing - m.id
                                                 progress = progress - m.id
                                                 if (r.isFailure) {
@@ -417,6 +422,7 @@ private fun CloudModelDialog(
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     key, { key = it }, label = { Text("密钥（API Key）") }, singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(6.dp))

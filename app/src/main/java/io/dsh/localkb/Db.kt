@@ -168,7 +168,19 @@ const val MODE_ALWAYS = "always"
 const val MODE_KEYWORD = "keyword"
 const val MODE_VECTOR = "vector"
 
-class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
+class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 20) {
+
+    private val attachmentRoot = java.io.File(context.applicationContext.filesDir, "attachments").canonicalFile
+
+    private fun <T> transaction(block: (SQLiteDatabase) -> T): T {
+        val database = writableDatabase
+        database.beginTransaction()
+        try {
+            val result = block(database)
+            database.setTransactionSuccessful()
+            return result
+        } finally { database.endTransaction() }
+    }
 
     /** 首次安装引导：已有任一配置（云端 API / 本地对话模型）就直接标记完成。 */
     fun ensureOnboardingState(hasModel: Boolean) {
@@ -220,6 +232,33 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         }
     }
 
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (db.isReadOnly) return
+        val migrated = db.rawQuery("SELECT v FROM setting WHERE k='credentials_encrypted_v1'", null)
+            .use { it.moveToFirst() && it.getString(0) == "1" }
+        if (migrated) return
+        db.beginTransaction()
+        try {
+            val keys = ArrayList<Pair<Long, String>>()
+            db.rawQuery("SELECT id,api_key FROM cloud_model", null).use { c ->
+                while (c.moveToNext()) keys.add(c.getLong(0) to c.getString(1))
+            }
+            keys.forEach { (id, value) ->
+                db.update("cloud_model", ContentValues().apply { put("api_key", credentials.encrypt(value)) },
+                    "id=?", arrayOf(id.toString()))
+            }
+            for (name in listOf("llm_key", "vision_key")) {
+                val value = db.rawQuery("SELECT v FROM setting WHERE k=?", arrayOf(name))
+                    .use { if (it.moveToFirst()) it.getString(0) else null }
+                if (value != null) db.update("setting", ContentValues().apply { put("v", credentials.encrypt(value)) },
+                    "k=?", arrayOf(name))
+            }
+            db.execSQL("INSERT OR REPLACE INTO setting(k,v) VALUES('credentials_encrypted_v1','1')")
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE kb(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, note TEXT, top_k INTEGER NOT NULL DEFAULT 5)")
         db.execSQL("CREATE TABLE doc(id INTEGER PRIMARY KEY AUTOINCREMENT, kb_id INTEGER NOT NULL, name TEXT NOT NULL, pages INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, src_path TEXT, pages_done INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'pdf')")
@@ -239,6 +278,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         runCatching { db.execSQL("ALTER TABLE lore_entry ADD COLUMN emb BLOB") }
         createCharacterTable(db)
         createChatTables(db)
+        ensureCurrentSchema(db)
     }
 
     private fun createLoreTables(db: SQLiteDatabase) {
@@ -279,119 +319,64 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         )
     }
 
+    private fun ensureColumn(db: SQLiteDatabase, table: String, name: String, definition: String) {
+        val exists = db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            var found = false
+            while (c.moveToNext()) if (c.getString(1) == name) found = true
+            found
+        }
+        if (!exists) db.execSQL("ALTER TABLE $table ADD COLUMN $name $definition")
+    }
+
+    private fun ensureCurrentSchema(db: SQLiteDatabase) {
+        createCharacterTable(db)
+        createChatTables(db)
+        createLoreTables(db)
+        db.execSQL("CREATE TABLE IF NOT EXISTS cloud_model(id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, api_key TEXT NOT NULL, model TEXT NOT NULL, notes TEXT, created_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS model_source(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL, builtin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS chat_summary(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, covered_to INTEGER NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS turn_memory(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, emb BLOB NOT NULL, created_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS chat_lore(chat_id INTEGER NOT NULL, book_id INTEGER NOT NULL, PRIMARY KEY(chat_id, book_id))")
+        val columns = mapOf(
+            "chat" to mapOf("origin_chat_id" to "INTEGER", "branch_from_message_id" to "INTEGER",
+                "kbs" to "TEXT", "assistant_name" to "TEXT", "assistant_note" to "TEXT",
+                "assistant_prompt" to "TEXT", "voice_id" to "TEXT", "assistant_avatar" to "TEXT",
+                "bg_path" to "TEXT", "bg_blur" to "INTEGER NOT NULL DEFAULT 8",
+                "bg_dim" to "INTEGER NOT NULL DEFAULT 60", "lorebook_id" to "INTEGER",
+                "revision" to "INTEGER NOT NULL DEFAULT 0"),
+            "message" to mapOf("parent_id" to "INTEGER", "model" to "TEXT",
+                "edited" to "INTEGER NOT NULL DEFAULT 0", "deleted" to "INTEGER NOT NULL DEFAULT 0",
+                "citations" to "TEXT", "attachments" to "TEXT"),
+            "doc" to mapOf("src_path" to "TEXT", "pages_done" to "INTEGER NOT NULL DEFAULT 0",
+                "kind" to "TEXT NOT NULL DEFAULT 'pdf'", "import_generation" to "INTEGER NOT NULL DEFAULT 0"),
+            "kb" to mapOf("note" to "TEXT", "top_k" to "INTEGER NOT NULL DEFAULT 5"),
+            "lore_entry" to mapOf("mode" to "TEXT NOT NULL DEFAULT 'always'", "keys" to "TEXT", "emb" to "BLOB",
+                "keys2" to "TEXT", "selective" to "INTEGER NOT NULL DEFAULT 0",
+                "case_sensitive" to "INTEGER NOT NULL DEFAULT 0", "scan_depth" to "INTEGER NOT NULL DEFAULT 0")
+        )
+        columns.forEach { (table, fields) -> fields.forEach { (name, definition) ->
+            ensureColumn(db, table, name, definition)
+        } }
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_summary_chat ON chat_summary(chat_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_memory_chat ON turn_memory(chat_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_chunk_doc_page ON chunk(doc_id,page)")
+        db.execSQL("INSERT OR IGNORE INTO chat_lore(chat_id,book_id) SELECT id,lorebook_id FROM chat WHERE lorebook_id IS NOT NULL")
+        // 所有删除/编辑入口都使派生记忆失效，包括未来新增的入口。
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS message_edit_memory AFTER UPDATE OF content,attachments ON message BEGIN DELETE FROM turn_memory WHERE chat_id=OLD.chat_id; DELETE FROM chat_summary WHERE chat_id=OLD.chat_id; UPDATE chat SET revision=revision+1 WHERE id=OLD.chat_id; END")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS message_delete_memory AFTER DELETE ON message BEGIN DELETE FROM turn_memory WHERE chat_id=OLD.chat_id; DELETE FROM chat_summary WHERE chat_id=OLD.chat_id; UPDATE chat SET revision=revision+1 WHERE id=OLD.chat_id; END")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS message_chat_guard BEFORE INSERT ON message WHEN NOT EXISTS(SELECT 1 FROM chat WHERE id=NEW.chat_id) BEGIN SELECT RAISE(ABORT,'chat no longer exists'); END")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS message_parent_guard BEFORE INSERT ON message WHEN NEW.parent_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM message WHERE id=NEW.parent_id AND chat_id=NEW.chat_id) BEGIN SELECT RAISE(ABORT,'invalid message parent'); END")
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 2) createCharacterTable(db)
-        if (oldVersion < 3) createChatTables(db)
-        val migrationErrors = ArrayList<String>()
-        if (oldVersion < 19) {
-            runCatching {
-                db.execSQL("CREATE TABLE IF NOT EXISTS chat_lore(chat_id INTEGER NOT NULL, book_id INTEGER NOT NULL, PRIMARY KEY(chat_id, book_id))")
-                db.execSQL("INSERT OR IGNORE INTO chat_lore(chat_id, book_id) SELECT id, lorebook_id FROM chat WHERE lorebook_id IS NOT NULL")
-            }.onFailure { android.util.Log.e("DbMigration", "chat_lore: $it") }
-        }
-        if (oldVersion < 18) {
-            listOf(
-                "ALTER TABLE lore_entry ADD COLUMN keys2 TEXT",
-                "ALTER TABLE lore_entry ADD COLUMN selective INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE lore_entry ADD COLUMN case_sensitive INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE lore_entry ADD COLUMN scan_depth INTEGER NOT NULL DEFAULT 0"
-            ).forEach { sql -> runCatching { db.execSQL(sql) }.onFailure { android.util.Log.e("DbMigration", "lore2: $it") } }
-        }
-        if (oldVersion < 17) {
-            runCatching {
-                db.execSQL("CREATE TABLE IF NOT EXISTS turn_memory(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, emb BLOB NOT NULL, created_at INTEGER NOT NULL)")
-                db.execSQL("CREATE INDEX IF NOT EXISTS idx_memory_chat ON turn_memory(chat_id)")
-            }.onFailure { android.util.Log.e("DbMigration", "memory: $it") }
-        }
-        if (oldVersion < 16) {
-            runCatching {
-                db.execSQL("CREATE TABLE IF NOT EXISTS chat_summary(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, covered_to INTEGER NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")
-                db.execSQL("CREATE INDEX IF NOT EXISTS idx_summary_chat ON chat_summary(chat_id)")
-            }.onFailure { android.util.Log.e("DbMigration", "summary: $it") }
-        }
-        if (oldVersion < 15) {
-            listOf(
-                "CREATE TABLE IF NOT EXISTS lorebook(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS lore_entry(id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
-                "CREATE INDEX IF NOT EXISTS idx_lore_book ON lore_entry(book_id)",
-                "ALTER TABLE chat ADD COLUMN lorebook_id INTEGER"
-            ).forEach { sql -> runCatching { db.execSQL(sql) }.onFailure { migrationErrors.add("$sql :: ${it.message}") } }
-        }
-        if (oldVersion < 15) {
-            listOf(
-                "ALTER TABLE lore_entry ADD COLUMN mode TEXT NOT NULL DEFAULT 'always'",
-                "ALTER TABLE lore_entry ADD COLUMN keys TEXT",
-                "ALTER TABLE lore_entry ADD COLUMN emb BLOB"
-            ).forEach { sql ->
-                runCatching { db.execSQL(sql) }.onFailure { android.util.Log.e("DbMigration", "lore: $it") }
-            }
-        }
-        if (oldVersion < 14) {
-            listOf(
-                "ALTER TABLE chat ADD COLUMN bg_path TEXT",
-                "ALTER TABLE chat ADD COLUMN bg_blur INTEGER NOT NULL DEFAULT 8",
-                "ALTER TABLE chat ADD COLUMN bg_dim INTEGER NOT NULL DEFAULT 60"
-            ).forEach { sql ->
-                runCatching { db.execSQL(sql) }.onFailure { migrationErrors.add("$sql :: ${it.message}") }
-            }
-        }
-        if (migrationErrors.isNotEmpty()) {
-            migrationErrors.forEach { android.util.Log.e("DbMigration", "failed: $it") }
-            runCatching {
-                db.execSQL("CREATE TABLE IF NOT EXISTS debug_log(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, message_id INTEGER, model TEXT, detail TEXT, created_at INTEGER)")
-                db.execSQL(
-                    "INSERT INTO debug_log(kind, message_id, model, detail, created_at) VALUES(?,?,?,?,?)",
-                    arrayOf<Any?>("migration_failed", oldVersion.toLong(), null, migrationErrors.joinToString(" | ").take(500), System.currentTimeMillis())
-                )
-            }
-        }
-        if (oldVersion < 13) {
-            runCatching { db.execSQL("CREATE TABLE IF NOT EXISTS cloud_model(id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, api_key TEXT NOT NULL, model TEXT NOT NULL, notes TEXT, created_at INTEGER NOT NULL)") }
-            runCatching { db.execSQL("CREATE TABLE IF NOT EXISTS model_source(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL, builtin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)") }
-        }
-        if (oldVersion < 12) {
-            runCatching { db.execSQL("ALTER TABLE message ADD COLUMN attachments TEXT") }
-        }
-        if (oldVersion < 11) {
-            runCatching { db.execSQL("ALTER TABLE chat ADD COLUMN assistant_avatar TEXT") }
-        }
-        if (oldVersion < 10) {
-            runCatching { db.execSQL("ALTER TABLE chat ADD COLUMN kbs TEXT") }
-            runCatching { db.execSQL("ALTER TABLE chat ADD COLUMN assistant_name TEXT") }
-            runCatching { db.execSQL("ALTER TABLE chat ADD COLUMN assistant_note TEXT") }
-            runCatching { db.execSQL("ALTER TABLE chat ADD COLUMN assistant_prompt TEXT") }
-            runCatching { db.execSQL("ALTER TABLE chat ADD COLUMN voice_id TEXT") }
-        }
-        if (oldVersion < 9) {
-            runCatching { db.execSQL("ALTER TABLE kb ADD COLUMN top_k INTEGER NOT NULL DEFAULT 5") }
-        }
-        if (oldVersion < 8) {
-            runCatching { db.execSQL("ALTER TABLE kb ADD COLUMN note TEXT") }
-        }
-        if (oldVersion < 7) {
-            runCatching { db.execSQL("ALTER TABLE doc ADD COLUMN kind TEXT NOT NULL DEFAULT 'pdf'") }
-        }
-        if (oldVersion < 6) {
-            runCatching { db.execSQL("ALTER TABLE message ADD COLUMN citations TEXT") }
-        }
-        if (oldVersion < 5) {
-            runCatching { db.execSQL("ALTER TABLE message ADD COLUMN parent_id INTEGER") }
-            runCatching { db.execSQL("ALTER TABLE message ADD COLUMN model TEXT") }
-            runCatching { db.execSQL("ALTER TABLE message ADD COLUMN edited INTEGER NOT NULL DEFAULT 0") }
-            runCatching { db.execSQL("ALTER TABLE message ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0") }
-            runCatching { db.execSQL("ALTER TABLE chat ADD COLUMN origin_chat_id INTEGER") }
-            runCatching { db.execSQL("ALTER TABLE chat ADD COLUMN branch_from_message_id INTEGER") }
-            runCatching {
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS debug_log(" +
-                        "id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, " +
-                        "message_id INTEGER, model TEXT, detail TEXT, created_at INTEGER NOT NULL)"
-                )
-            }
-        }
-        if (oldVersion < 4) {
-            runCatching { db.execSQL("ALTER TABLE doc ADD COLUMN src_path TEXT") }
-            runCatching { db.execSQL("ALTER TABLE doc ADD COLUMN pages_done INTEGER NOT NULL DEFAULT 0") }
+        // SQLiteOpenHelper 在升级事务中执行；补列按依赖顺序运行，异常会回滚。
+        ensureCurrentSchema(db)
+        if (oldVersion < 20) {
+            db.delete("turn_memory", null, null)
+            db.delete("chat_summary", null, null)
+            db.execSQL("DELETE FROM chat_lore WHERE chat_id NOT IN (SELECT id FROM chat) OR book_id NOT IN (SELECT id FROM lorebook)")
+            db.execSQL("DELETE FROM message WHERE chat_id NOT IN (SELECT id FROM chat)")
+            db.execSQL("DELETE FROM chunk WHERE doc_id NOT IN (SELECT id FROM doc)")
         }
     }
 
@@ -552,18 +537,21 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         writableDatabase.update("lorebook", cv, "id=?", arrayOf(id.toString()))
     }
 
-    fun addTurnMemory(chatId: Long, messageId: Long, text: String, emb: FloatArray) {
+    fun addTurnMemory(chatId: Long, messageId: Long, text: String, emb: FloatArray, expectedRevision: Long? = chatRevision(chatId)) = transaction { _ ->
+        if (expectedRevision == null || chatRevision(chatId) != expectedRevision || messageById(messageId)?.chatId != chatId) return@transaction
+
         val cv = ContentValues().apply {
             put("chat_id", chatId); put("message_id", messageId); put("text", text)
             put("emb", floatsToBytes(emb)); put("created_at", System.currentTimeMillis())
         }
-        writableDatabase.insert("turn_memory", null, cv)
+        writableDatabase.insertOrThrow("turn_memory", null, cv)
+        Unit
     }
 
     fun listTurnMemories(chatId: Long, limit: Int = 500): List<TurnMemory> {
         val out = ArrayList<TurnMemory>()
         readableDatabase.rawQuery(
-            "SELECT message_id,text,emb FROM turn_memory WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+            "SELECT t.message_id,t.text,t.emb FROM turn_memory t JOIN message m ON m.id=t.message_id AND m.chat_id=t.chat_id WHERE t.chat_id=? AND m.deleted=0 ORDER BY t.id DESC LIMIT ?",
             arrayOf(chatId.toString(), limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
@@ -612,12 +600,14 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         writableDatabase.delete("chat_summary", "chat_id=?", arrayOf(chatId.toString()))
     }
 
-    fun addSummary(chatId: Long, coveredTo: Long, text: String) {
+    fun addSummary(chatId: Long, coveredTo: Long, text: String, expectedRevision: Long? = chatRevision(chatId)) = transaction { _ ->
+        if (expectedRevision == null || chatRevision(chatId) != expectedRevision || messageById(coveredTo)?.chatId != chatId) return@transaction
         val cv = ContentValues().apply {
             put("chat_id", chatId); put("covered_to", coveredTo)
             put("text", text); put("created_at", System.currentTimeMillis())
         }
-        writableDatabase.insert("chat_summary", null, cv)
+        writableDatabase.insertOrThrow("chat_summary", null, cv)
+        Unit
     }
 
     fun messagesBetween(chatId: Long, afterId: Long, beforeIdExclusive: Long): List<MessageRow> {
@@ -697,13 +687,14 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         selective: Boolean = false,
         caseSensitive: Boolean = false,
         scanDepth: Int = 0,
+        enabled: Boolean = true,
     ): Long {
         val maxSort = readableDatabase.rawQuery(
             "SELECT COALESCE(MAX(sort),0) FROM lore_entry WHERE book_id=?", arrayOf(bookId.toString())
         ).use { c -> if (c.moveToNext()) c.getInt(0) else 0 }
         val cv = ContentValues().apply {
             put("book_id", bookId); put("title", title); put("content", content)
-            put("enabled", 1); put("sort", maxSort + 1); put("created_at", System.currentTimeMillis())
+            put("enabled", if (enabled) 1 else 0); put("sort", maxSort + 1); put("created_at", System.currentTimeMillis())
             put("mode", mode); put("keys", keys)
             put("keys2", keys2); put("selective", if (selective) 1 else 0)
             put("case_sensitive", if (caseSensitive) 1 else 0); put("scan_depth", scanDepth)
@@ -870,10 +861,18 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
     }
 
     fun deleteChat(id: Long) {
-        writableDatabase.delete("message", "chat_id=?", arrayOf(id.toString()))
-        writableDatabase.delete("chat", "id=?", arrayOf(id.toString()))
-        writableDatabase.delete("turn_memory", "chat_id=?", arrayOf(id.toString()))
-        writableDatabase.delete("chat_summary", "chat_id=?", arrayOf(id.toString()))
+        LoreSticky.clear(id)
+        val deleted = transaction { database ->
+            val rows = messages(id, Int.MAX_VALUE)
+            database.delete("message", "chat_id=?", arrayOf(id.toString()))
+            database.delete("chat_lore", "chat_id=?", arrayOf(id.toString()))
+            database.delete("turn_memory", "chat_id=?", arrayOf(id.toString()))
+            database.delete("chat_summary", "chat_id=?", arrayOf(id.toString()))
+            database.delete("setting", "k=?", arrayOf("gen_chat_$id"))
+            database.delete("chat", "id=?", arrayOf(id.toString()))
+            rows
+        }
+        cleanDeletedAttachments(deleted)
     }
 
     fun addMessage(
@@ -895,12 +894,13 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
             put("citations", citations)
             put("attachments", attachments)
         }
-        val id = writableDatabase.insert("message", null, cv)
+        val id = writableDatabase.insertOrThrow("message", null, cv)
         touchChat(chatId)
         return id
     }
 
     fun updateMessageContent(id: Long, content: String) {
+        messageById(id)?.let { LoreSticky.clear(it.chatId) }
         val cv = ContentValues().apply {
             put("content", content)
             put("edited", 1)
@@ -908,43 +908,63 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         writableDatabase.update("message", cv, "id=?", arrayOf(id.toString()))
     }
 
+    private fun messageById(id: Long): MessageRow? {
+        val chatId = readableDatabase.rawQuery("SELECT chat_id FROM message WHERE id=?", arrayOf(id.toString())).use {
+            if (it.moveToFirst()) it.getLong(0) else null
+        } ?: return null
+        return messages(chatId, Int.MAX_VALUE).firstOrNull { it.id == id }
+    }
+
     fun deleteMessage(id: Long) {
-        writableDatabase.delete("message", "id=?", arrayOf(id.toString()))
+        messageById(id)?.let { LoreSticky.clear(it.chatId) }
+        val deleted = transaction { database ->
+            val row = messageById(id) ?: return@transaction emptyList<MessageRow>()
+            val reparent = ContentValues().apply { put("parent_id", row.parentId) }
+            database.update("message", reparent, "chat_id=? AND parent_id=?", arrayOf(row.chatId.toString(), id.toString()))
+            database.delete("message", "id=?", arrayOf(id.toString()))
+            listOf(row)
+        }
+        cleanDeletedAttachments(deleted)
     }
 
-    /** 删除该消息及其后（同会话、id 更大）的所有消息。 */
-    /** 只删除该消息及其树中后代（同问题的其它回答保留）。返回删除条数。 */
+    /** 仅回收真实删除的节点附件，保留其它分支共享的文件。 */
     fun deleteMessageTree(chatId: Long, id: Long): Int {
-        val children = HashMap<Long, MutableList<Long>>()
-        val roots = HashSet<Long>()
-        readableDatabase.rawQuery("SELECT id,parent_id FROM message WHERE chat_id=?", arrayOf(chatId.toString())).use { c ->
-            while (c.moveToNext()) {
-                val mid = c.getLong(0)
-                val pid = if (c.isNull(1)) null else c.getLong(1)
-                if (pid == null) roots.add(mid) else children.getOrPut(pid) { mutableListOf() }.add(mid)
+        LoreSticky.clear(chatId)
+        val deleted = transaction { database ->
+            val all = messages(chatId, Int.MAX_VALUE)
+            val ids = MessageGraph.descendants(all, id)
+            val rows = all.filter { it.id in ids }
+            rows.chunked(400).forEach { part ->
+                val placeholders = part.joinToString(",") { "?" }
+                database.delete("message", "chat_id=? AND id IN ($placeholders)",
+                    arrayOf(chatId.toString(), *part.map { it.id.toString() }.toTypedArray()))
             }
+            rows
         }
-        val victims = LinkedHashSet<Long>()
-        val stack = ArrayDeque<Long>()
-        stack.add(id)
-        while (stack.isNotEmpty()) {
-            val cur = stack.removeLast()
-            if (!victims.add(cur)) continue
-            children[cur]?.forEach { stack.add(it) }
-        }
-        val ids = victims.toList()
-        if (ids.isEmpty()) return 0
-        ids.chunked(400).forEach { part ->
-            val ph = part.joinToString(",") { "?" }
-            writableDatabase.delete("message", "chat_id=? AND id IN ($ph)",
-                arrayOf(chatId.toString(), *part.map { it.toString() }.toTypedArray()))
-        }
-        return ids.size
+        cleanDeletedAttachments(deleted)
+        return deleted.size
     }
 
-    fun deleteMessageAndAfter(chatId: Long, id: Long) {
-        writableDatabase.delete("message", "chat_id=? AND id>=?", arrayOf(chatId.toString(), id.toString()))
+    private fun cleanDeletedAttachments(rows: List<MessageRow>) {
+        val paths = rows.flatMap { row ->
+            val entries = runCatching { org.json.JSONArray(row.attachments ?: "[]") }.getOrElse { org.json.JSONArray() }
+            (0 until entries.length()).mapNotNull { entries.optJSONObject(it)?.optString("path") }
+        }.filter { it.isNotBlank() }.distinct()
+        paths.forEach { path ->
+            // 查询失败时保留文件；决不能把异常等同于零引用。
+            runCatching {
+                val file = java.io.File(path).canonicalFile
+                if (file.parentFile == attachmentRoot && attachmentRefCount(path, null) == 0) file.delete()
+            }.onFailure { android.util.Log.w("Attachments", "cleanup deferred", it) }
+        }
     }
+
+    fun historyTo(chatId: Long, messageId: Long?): List<MessageRow> =
+        MessageGraph.ancestors(messages(chatId, Int.MAX_VALUE), messageId)
+
+    fun chatRevision(chatId: Long): Long? = readableDatabase.rawQuery(
+        "SELECT revision FROM chat WHERE id=?", arrayOf(chatId.toString())
+    ).use { if (it.moveToFirst()) it.getLong(0) else null }
 
     fun log(kind: String, messageId: Long?, model: String?, detail: String? = null) {
         val cv = ContentValues().apply {
@@ -1001,24 +1021,16 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
                 put("assistant_prompt", from.assistantPrompt)
                 put("voice_id", from.voiceId)
                 put("assistant_avatar", from.assistantAvatar)
+                put("bg_path", from.bgPath)
+                put("bg_blur", from.bgBlur)
+                put("bg_dim", from.bgDim)
+                put("lorebook_id", from.lorebookId)
             }
             val newChatId = db.insertOrThrow("chat", null, cv)
+            setChatLorebooks(newChatId, chatLoreIds(from.id))
+            getSetting("gen_chat_${from.id}")?.let { setSetting("gen_chat_$newChatId", it) }
 
-            val rows = ArrayList<MessageRow>()
-            db.rawQuery(
-                "SELECT id,chat_id,role,content,created_at,parent_id,model,edited,citations,attachments FROM message " +
-                    "WHERE chat_id=? AND id<=? AND deleted=0 ORDER BY id ASC",
-                arrayOf(from.id.toString(), uptoMessageId.toString())
-            ).use { c ->
-                while (c.moveToNext()) {
-                    rows.add(
-                        MessageRow(
-                            c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getLong(4),
-                            if (c.isNull(5)) null else c.getLong(5), c.getString(6), c.getInt(7) == 1, c.getString(8), c.getString(9)
-                        )
-                    )
-                }
-            }
+            val rows = historyTo(from.id, uptoMessageId)
             val idMap = HashMap<Long, Long>()
             for (m in rows) {
                 val mappedParent = m.parentId?.let { idMap[it] }
@@ -1171,8 +1183,8 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         // 先用 LIKE 粗筛，再解析 JSON 精确比对（避免路径子串误判）
         var count = 0
         readableDatabase.rawQuery(
-            "SELECT attachments FROM message WHERE deleted=0 AND attachments IS NOT NULL AND id<>? AND attachments LIKE ?",
-            arrayOf((excludeMessageId ?: -1).toString(), "%${path.replace("\\", "\\\\")}%")
+            "SELECT attachments FROM message WHERE deleted=0 AND attachments IS NOT NULL AND id<>?",
+            arrayOf((excludeMessageId ?: -1).toString())
         ).use { c ->
             while (c.moveToNext()) {
                 val json = c.getString(0) ?: continue
@@ -1246,7 +1258,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         val args = if (type == null) null else arrayOf(type)
         readableDatabase.rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
-                out.add(CloudModel(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5), c.getString(6)))
+                out.add(CloudModel(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), credentials.decrypt(c.getString(4)), c.getString(5), c.getString(6)))
             }
         }
         return out
@@ -1257,7 +1269,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
     fun addCloudModel(type: String, name: String, baseUrl: String, apiKey: String, model: String, notes: String?): Long {
         val cv = ContentValues().apply {
             put("type", type); put("name", name); put("base_url", baseUrl)
-            put("api_key", apiKey); put("model", model); put("notes", notes)
+            put("api_key", credentials.encrypt(apiKey)); put("model", model); put("notes", notes)
             put("created_at", System.currentTimeMillis())
         }
         return writableDatabase.insert("cloud_model", null, cv)
@@ -1265,7 +1277,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
 
     fun updateCloudModel(id: Long, name: String, baseUrl: String, apiKey: String, model: String, notes: String?) {
         val cv = ContentValues().apply {
-            put("name", name); put("base_url", baseUrl); put("api_key", apiKey); put("model", model); put("notes", notes)
+            put("name", name); put("base_url", baseUrl); put("api_key", credentials.encrypt(apiKey)); put("model", model); put("notes", notes)
         }
         writableDatabase.update("cloud_model", cv, "id=?", arrayOf(id.toString()))
     }
@@ -1299,6 +1311,34 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         writableDatabase.delete("model_source", "id=?", arrayOf(id.toString()))
     }
 
+    fun importGeneration(docId: Long): Long? = readableDatabase.rawQuery(
+        "SELECT import_generation FROM doc WHERE id=?", arrayOf(docId.toString())
+    ).use { if (it.moveToFirst()) it.getLong(0) else null }
+
+    fun resetImport(docId: Long) = transaction { database ->
+        database.delete("chunk", "doc_id=?", arrayOf(docId.toString()))
+        database.execSQL("UPDATE doc SET pages_done=0,chars=0,status='queued',import_generation=import_generation+1 WHERE id=?", arrayOf(docId))
+    }
+
+    fun importStatus(docId: Long, generation: Long, status: String) {
+        val values = ContentValues().apply { put("status", status) }
+        writableDatabase.update("doc", values, "id=? AND import_generation=?", arrayOf(docId.toString(), generation.toString()))
+    }
+
+    fun commitImportPage(docId: Long, generation: Long, page: Int, total: Int,
+        chars: Int, items: List<Triple<Int, String, FloatArray>>): Boolean = transaction { database ->
+        if (importGeneration(docId) != generation) return@transaction false
+        val document = docById(docId) ?: return@transaction false
+        database.delete("chunk", "doc_id=? AND page=?", arrayOf(docId.toString(), page.toString()))
+        addChunks(document.kbId, docId, items)
+        val values = ContentValues().apply {
+            put("pages", total); put("pages_done", page); put("chars", chars); put("status", "embedding")
+        }
+        database.update("doc", values, "id=?", arrayOf(docId.toString()))
+        Hybrid.invalidate(document.kbId)
+        true
+    }
+
     fun addChunks(kbId: Long, docId: Long, chunks: List<Triple<Int, String, FloatArray>>) {
         val db = writableDatabase
         db.beginTransaction()
@@ -1311,7 +1351,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
                     put("text", text)
                     put("emb", floatsToBytes(emb))
                 }
-                db.insert("chunk", null, cv)
+                db.insertOrThrow("chunk", null, cv)
             }
             db.setTransactionSuccessful()
         } finally {
@@ -1337,6 +1377,13 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
         return out
     }
 
+    fun documentText(docId: Long, page: Int): String {
+        val parts = ArrayList<String>()
+        readableDatabase.rawQuery("SELECT text FROM chunk WHERE doc_id=? AND page=? ORDER BY id",
+            arrayOf(docId.toString(), page.toString())).use { c -> while (c.moveToNext()) parts.add(c.getString(0)) }
+        return parts.joinToString("\n\n")
+    }
+
     fun chunkCount(kbId: Long): Int {
         readableDatabase.rawQuery("SELECT COUNT(*) FROM chunk WHERE kb_id=?", arrayOf(kbId.toString())).use { c ->
             if (c.moveToFirst()) return c.getInt(0)
@@ -1346,7 +1393,10 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
 
     fun getSetting(key: String): String? {
         readableDatabase.rawQuery("SELECT v FROM setting WHERE k=?", arrayOf(key)).use { c ->
-            if (c.moveToFirst()) return c.getString(0)
+            if (c.moveToFirst()) {
+                val value = c.getString(0) ?: return null
+                return if (key == "llm_key" || key == "vision_key") credentials.decrypt(value) else value
+            }
         }
         return null
     }
@@ -1354,7 +1404,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "localkb.db", null, 19) {
     fun setSetting(key: String, value: String) {
         val cv = ContentValues().apply {
             put("k", key)
-            put("v", value)
+            put("v", if (key == "llm_key" || key == "vision_key") credentials.encrypt(value) else value)
         }
         writableDatabase.insertWithOnConflict("setting", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }

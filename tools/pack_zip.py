@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import zipfile
+from pathlib import Path
 
 
 def sha256_file(path: str) -> str:
@@ -34,6 +35,12 @@ def pack(src: str, out: str, deflate: bool = False) -> dict:
         raise SystemExit(f"不是目录: {src}")
     if not os.path.isfile(os.path.join(src, "meta.properties")):
         raise SystemExit(f"{src} 里没有 meta.properties，先运行 make_voice.py / prepare_character.py")
+
+    source, target = Path(src).resolve(), Path(out).resolve()
+    if target == source or source in target.parents:
+        raise ValueError("输出 ZIP 必须位于声音包目录之外")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    out = str(target)
 
     top = os.path.basename(src)
     method = zipfile.ZIP_DEFLATED if deflate else zipfile.ZIP_STORED

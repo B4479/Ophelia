@@ -35,6 +35,8 @@ object ModelPrefs {
 
     /** 把选中的云端配置同步到旧设置键（供旧代码/兼容读取）。 */
     fun syncLegacy(db: Db, chatSel: String, visionSel: String) {
+        if (!isCloud(chatSel)) listOf("llm_base", "llm_key", "llm_model").forEach { db.setSetting(it, "") }
+        if (!isCloud(visionSel)) listOf("vision_base", "vision_key", "vision_model").forEach { db.setSetting(it, "") }
         cloudModel(db, chatSel)?.let { m ->
             db.setSetting("llm_base", m.baseUrl)
             db.setSetting("llm_key", m.apiKey)

@@ -12,6 +12,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import java.io.File
 import java.util.zip.ZipInputStream
 
@@ -49,12 +52,7 @@ object TtsVoices {
     }
 
     /** 只接受真正可读的完整声音包（共享目录里的包对我们是不可读的，要过滤掉）。 */
-    private fun isUsable(dir: File): Boolean {
-        val meta = File(dir, "meta.properties")
-        val vits = File(dir, "vits_fp32.onnx")
-        return meta.isFile && meta.canRead() && meta.length() > 0 &&
-            vits.isFile && vits.canRead() && vits.length() > 0
-    }
+    private fun isUsable(dir: File): Boolean = VoicePackValidator.errors(dir).isEmpty()
 
     fun list(context: Context): List<TtsVoice> {
         val roots = mutableListOf(voicesRoot(context))
@@ -85,61 +83,51 @@ object TtsVoices {
     /** 从 zip 导入一个声音包（压缩包内任意层级含 meta.properties 即可）。 */
     fun importZip(context: Context, uri: Uri, onProgress: (String) -> Unit = {}): Result<TtsVoice> = runCatching {
         val root = voicesRoot(context)
-        val tmp = File(context.cacheDir, "voice_import")
-        if (tmp.exists()) tmp.deleteRecursively()
-        tmp.mkdirs()
-
-        onProgress("读取压缩包…")
-        var total = 0L
-        val buffer = ByteArray(1 shl 16)
-        context.contentResolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "无法打开文件" }
-            ZipInputStream(input.buffered()).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    val name = entry.name
-                    if (!entry.isDirectory && !name.contains("..")) {
-                        val out = File(tmp, name)
-                        out.parentFile?.mkdirs()
-                        out.outputStream().use { os ->
-                            while (true) {
-                                val n = zis.read(buffer)
-                                if (n <= 0) break
-                                os.write(buffer, 0, n)
-                                total += n
+        val tmp = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "voice-import-").toFile()
+        try {
+            var total = 0L
+            var count = 0
+            val seen = HashSet<String>()
+            val buffer = ByteArray(65536)
+            context.contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "无法打开文件" }
+                ZipInputStream(input.buffered()).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        require(++count <= 10000) { "声音包文件数量过多" }
+                        val destination = File(tmp, entry.name).canonicalFile
+                        require(destination.toPath().startsWith(tmp.canonicalFile.toPath()) && destination != tmp.canonicalFile) { "声音包含不安全路径" }
+                        require(seen.add(destination.path)) { "声音包含重复文件" }
+                        if (entry.isDirectory) destination.mkdirs() else {
+                            destination.parentFile?.mkdirs()
+                            destination.outputStream().use { out ->
+                                while (true) {
+                                    val n = zip.read(buffer)
+                                    if (n < 0) break
+                                    total += n
+                                    require(total <= 8L * 1024 * 1024 * 1024) { "声音包解压后超过 8 GiB" }
+                                    require(tmp.usableSpace > 32L * 1024 * 1024) { "存储空间不足" }
+                                    out.write(buffer, 0, n)
+                                }
                             }
                         }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
                 }
             }
-        }
-
-        val metaDir = runCatching {
-            tmp.walkTopDown().firstOrNull { it.isDirectory && File(it, "meta.properties").exists() }
-        }.getOrNull() ?: error("压缩包里没有 meta.properties")
-
-        val displayName = runCatching {
-            File(metaDir, "meta.properties").readLines()
-                .firstOrNull { it.startsWith("name=") }?.substringAfter("=")?.trim()
-        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: metaDir.name
-
-        var destName = metaDir.name
-        var dest = File(root, destName)
-        var i = 2
-        while (dest.exists()) {
-            destName = "${metaDir.name}_$i"
-            dest = File(root, destName)
-            i++
-        }
-        onProgress("写入 ${destName}…")
-        metaDir.copyRecursively(dest, overwrite = true)
-        tmp.deleteRecursively()
-
-        val mb = total / 1024.0 / 1024.0
-        onProgress("导入完成：$displayName（%.1f MB）".format(mb))
-        TtsVoice(dest.name, displayName, dest)
+            val candidates = tmp.walkTopDown().filter { it.isFile && it.name == "meta.properties" }.toList()
+            require(candidates.size == 1) { "声音包必须包含且只包含一个 meta.properties" }
+            val source = candidates.single().parentFile!!
+            val errors = VoicePackValidator.errors(source)
+            require(errors.isEmpty()) { errors.joinToString("；") }
+            val meta = java.util.Properties().apply { File(source, "meta.properties").reader(Charsets.UTF_8).use { load(it) } }
+            val name = meta.getProperty("name")?.takeIf { it.isNotBlank() } ?: source.name
+            val dest = File(root, "voice_" + java.util.UUID.randomUUID().toString())
+            require(source.renameTo(dest)) { "声音包安装失败" }
+            onProgress("导入完成：$name")
+            TtsVoice(dest.name, name, dest)
+        } finally { tmp.deleteRecursively() }
     }
 
     fun delete(voice: TtsVoice): Boolean = runCatching { voice.dir.deleteRecursively() }.getOrDefault(false)
@@ -151,6 +139,9 @@ object TtsVoices {
  * 合成下一句的同时播放当前句，首句合成完即可出声。
  */
 class TtsPlayer(private val context: Context) {
+    private val playbackMutex = kotlinx.coroutines.sync.Mutex()
+    private val generation = java.util.concurrent.atomic.AtomicLong()
+    @Volatile private var closed = false
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var job: Job? = null
@@ -189,22 +180,27 @@ class TtsPlayer(private val context: Context) {
         return e
     }
 
+    @Synchronized
     fun speak(text: String, voice: TtsVoice?, speed: Int = 100) {
         val clean = text.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty() || closed) return
         stop()
+        val request = generation.get()
         // P2-8：在启动协程前同步置位，避免快速连点重复进入
         speaking = true
         onSpeakingChanged?.invoke(true)
 
         job = scope.launch {
+            playbackMutex.withLock {
+            kotlinx.coroutines.coroutineScope {
+            if (request != generation.get()) return@coroutineScope
             try {
                 val v = voice ?: TtsVoices.list(context).firstOrNull() ?: run {
                     status = "没有可用的声音包"
-                    return@launch
+                    return@coroutineScope
                 }
                 val sentences = split(clean)
-                if (sentences.isEmpty()) return@launch
+                if (sentences.isEmpty()) return@coroutineScope
 
                 status = "加载音色 ${v.name}…"
                 val e = engineFor(v)
@@ -218,7 +214,7 @@ class TtsPlayer(private val context: Context) {
                                 ?: e.synthesize(s, speed.coerceIn(50, 200))
                             if (pcm.isNotEmpty()) {
                                 synchronized(cache) { cache[key] = pcm }
-                                status = "合成 ${idx + 1}/${sentences.size}…"
+                                if (request == generation.get()) status = "合成 ${idx + 1}/${sentences.size}…"
                                 ch.send(pcm)
                             }
                         }
@@ -229,18 +225,24 @@ class TtsPlayer(private val context: Context) {
 
                 var played = 0
                 for (pcm in ch) {
-                    if (!speaking) break
+                    if (!speaking || request != generation.get()) break
                     status = "播放中 ${played + 1}/${sentences.size}"
-                    play(pcm)
+                    play(pcm, request)
                     played++
                 }
                 producer.cancel()
-                status = if (played > 0) null else "没有合成出音频"
-            } catch (t: Throwable) {
-                status = "朗读失败：${t.message}"
+                if (request == generation.get()) status = if (played > 0) null else "没有合成出音频"
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (t: Exception) {
+                if (request == generation.get()) status = "朗读失败：${t.message}"
             } finally {
-                speaking = false
-                onSpeakingChanged?.invoke(false)
+                if (request == generation.get()) {
+                    speaking = false
+                    onSpeakingChanged?.invoke(false)
+                }
+            }
+            }
             }
         }
     }
@@ -280,7 +282,7 @@ class TtsPlayer(private val context: Context) {
         return out.filter { it.isNotBlank() }
     }
 
-    private fun play(pcm: ShortArray) {
+    private fun play(pcm: ShortArray, request: Long) {
         val bytes = pcm.size * 2
         val t = AudioTrack.Builder()
             .setAudioAttributes(
@@ -299,36 +301,53 @@ class TtsPlayer(private val context: Context) {
             .setTransferMode(AudioTrack.MODE_STATIC)
             .setBufferSizeInBytes(bytes)
             .build()
+        try {
+        if (request != generation.get()) return
         track = t
         t.write(pcm, 0, pcm.size)
         t.play()
         val ms = (pcm.size.toLong() * 1000 / GsvEngine.SAMPLE_RATE).toInt()
         val end = System.currentTimeMillis() + ms
-        while (speaking && System.currentTimeMillis() < end) {
+        while (speaking && request == generation.get() && System.currentTimeMillis() < end) {
             Thread.sleep(20)
         }
+        } finally {
         runCatching { t.stop() }
         runCatching { t.release() }
         if (track === t) track = null
+        }
     }
 
+    @Synchronized
     fun stop() {
+        generation.incrementAndGet()
         speaking = false
+        onSpeakingChanged?.invoke(false)
         job?.cancel()
         job = null
         track?.let {
             runCatching { it.pause() }
             runCatching { it.flush() }
-            runCatching { it.release() }
         }
         track = null
         status = null
     }
 
-    fun close() {
+    suspend fun deleteVoice(voice: TtsVoice): Boolean {
         stop()
-        engine?.close()
-        engine = null
-        engineDir = null
+        return playbackMutex.withLock {
+            if (engineDir == voice.dir.absolutePath) { engine?.close(); engine = null; engineDir = null }
+            synchronized(cache) { cache.clear() }
+            TtsVoices.delete(voice)
+        }
+    }
+
+    fun close() {
+        closed = true
+        stop()
+        scope.launch {
+            playbackMutex.withLock { engine?.close(); engine = null; engineDir = null }
+            scope.cancel()
+        }
     }
 }
