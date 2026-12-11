@@ -89,7 +89,7 @@ object Hybrid {
         return order.map { i ->
             val c = cands[i]
             Hit(c.chunk.docId, c.chunk.docName, c.chunk.page, c.chunk.text,
-                0.65f * nd[i].toFloat() + 0.35f * nb[i].toFloat(), c.dense.toFloat())
+                (0.65 * nd[i] + 0.35 * nb[i]).toFloat(), c.dense.toFloat())
         }
     }
 
@@ -133,46 +133,8 @@ object Hybrid {
         val chunks = chunks(db, kbId)
         if (chunks.isEmpty()) return emptyList()
 
-        // --- BM25 leg ---
-        val qTerms = tokenize(query).distinct()
-        val docs = chunks.map { tokenize(it.text) }
-        val n = docs.size
-        val nD = n.toDouble()
-        val avgLen = docs.sumOf { it.size }.toDouble() / nD
-        val df = HashMap<String, Int>()
-        for (d in docs) {
-            for (t in qTerms) if (d.contains(t)) df[t] = (df[t] ?: 0) + 1
-        }
-        val k1 = 1.2
-        val b = 0.75
-        val bm25 = DoubleArray(n)
-        for (i in docs.indices) {
-            val d = docs[i]
-            if (d.isEmpty()) continue
-            val len = d.size.toDouble()
-            var s = 0.0
-            for (t in qTerms) {
-                val f = d.count { it == t }.toDouble()
-                if (f == 0.0) continue
-                val idf = ln(1 + (nD - (df[t] ?: 0) + 0.5) / ((df[t] ?: 0) + 0.5))
-                s += idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * len / avgLen))
-            }
-            bm25[i] = s
-        }
-
-        // --- dense leg ---
-        val dense = DoubleArray(n) { cosine(queryVec, chunks[it].emb).toDouble() }
-
-        fun minmax(a: DoubleArray): DoubleArray {
-            var lo = Double.MAX_VALUE
-            var hi = -Double.MAX_VALUE
-            for (v in a) {
-                if (v < lo) lo = v
-                if (v > hi) hi = v
-            }
-            val range = hi - lo
-            return if (range < 1e-9) DoubleArray(a.size) { 0.0 } else DoubleArray(a.size) { (a[it] - lo) / range }
-        }
+        val n = chunks.size
+        val (bm25, dense) = score(chunks, query, queryVec)
 
         val nb = minmax(bm25)
         val nd = minmax(dense)

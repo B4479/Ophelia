@@ -239,4 +239,17 @@ class RegressionTest {
         assertTrue(stored.startsWith("test:"))
     }
 
+
+    @Test fun retrievalHonorsEachKnowledgeBaseQuotaAndSharesScoring() {
+        val a=db.createKb("a"); val b=db.createKb("b")
+        val da=db.addDoc(a,"doc-a","txt"); val dbid=db.addDoc(b,"doc-b","txt")
+        db.addChunks(a,da,listOf(Triple(1,"苹果水果",floatArrayOf(1f)),Triple(2,"苹果",floatArrayOf(0.9f)),Triple(3,"水果",floatArrayOf(0.8f))))
+        db.addChunks(b,dbid,listOf(Triple(1,"苹果",floatArrayOf(0.7f)),Triple(2,"水果",floatArrayOf(0.6f))))
+        Hybrid.invalidate(a); Hybrid.invalidate(b)
+        val hits=Hybrid.searchMulti(db,listOf(a,b),"苹果",floatArrayOf(1f),mapOf(a to 1,b to 1),8)
+        assertEquals(2,hits.size); assertEquals(setOf(da,dbid),hits.map { it.docId }.toSet())
+        assertEquals(Hybrid.search(db,a,"苹果",floatArrayOf(1f),2),
+            Hybrid.searchMulti(db,listOf(a),"苹果",floatArrayOf(1f),mapOf(a to 2),2))
+    }
+
 }
