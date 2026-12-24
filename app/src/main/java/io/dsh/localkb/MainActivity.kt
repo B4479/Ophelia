@@ -57,6 +57,8 @@ class MainActivity : ComponentActivity() {
         // Android 15+ 强制 edge-to-edge：adjustResize 不再生效，必须自己处理 IME insets
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val db = Db(applicationContext)
+        AppNetwork.refresh(db)
+        DataBackup.clearAbandonedPreviews(applicationContext)
         // 首启引导状态必须在 UI 组合前落库，否则第一帧读不到标志位、弹窗不出现
         runCatching {
             val hasApi = !db.getSetting("llm_key").isNullOrBlank() || db.listCloudModels().isNotEmpty()
@@ -532,26 +534,28 @@ private fun KbScreen(db: Db, kb: Kb, tts: TtsPlayer, amb: AmbienceEngine, onBack
                         val q = query.trim()
                         if (q.isEmpty()) return@IconButton
                         scope.launch {
-                            busy = true; error = null; answer = null
+                            busy = true; error = null; answer = null; hits = emptyList()
                             try {
                                 val emb = withContext(Dispatchers.Default) { EmbedderHolder.get(context).embed(q) }
                                 val found = withContext(Dispatchers.IO) { Hybrid.search(db, kb.id, q, emb, kb.topK) }
-                                hits = found
                                 if (found.isNotEmpty()) {
                                     val selection = ModelPrefs.chatSel(db)
                                     val cfg = Llm.loadConfig(db)
+                                    var included = found
                                     answer = withContext(Dispatchers.IO) {
                                         if (ModelPrefs.isCloud(selection)) {
                                             requireNotNull(cfg) { "所选云端模型无效" }
                                             Llm.answer(cfg, q, found).getOrThrow()
                                         } else {
                                             val model = requireNotNull(ModelPrefs.localModel(selection))
-                                            val passages = ContextBuilder.hits(found, 220, 1600, 2).joinToString("\n\n") { it.text }
-                                            LocalLlm.chat(context, "只能依据给定资料回答，资料不足时明确说明。", emptyList(),
-                                                passages + "\n\n问题：" + q, modelFile = Catalog.file(context, model),
-                                                params = GenParamsStore.global(db)).getOrThrow()
+                                            LocalLlm.chat(context, "只能依据给定资料回答，资料不足时明确说明。引用使用 [1][2]。", emptyList(),
+                                                q, modelFile = Catalog.file(context, model),
+                                                params = GenParamsStore.global(db),
+                                                passages = ContextBuilder.hits(found, 220, 1600, 2),
+                                                onPacked = { included = it.included }).getOrThrow()
                                         }
                                     }
+                                    hits = included
                                 }
                             } catch (t: Throwable) {
                                 error = t.message

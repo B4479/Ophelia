@@ -333,6 +333,16 @@ class TtsPlayer(private val context: Context) {
         status = null
     }
 
+    suspend fun resetForRestore() {
+        stop()
+        playbackMutex.withLock {
+            engine?.close()
+            engine = null
+            engineDir = null
+            synchronized(cache) { cache.clear() }
+        }
+    }
+
     suspend fun deleteVoice(voice: TtsVoice): Boolean {
         stop()
         return playbackMutex.withLock {

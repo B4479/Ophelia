@@ -134,15 +134,21 @@ class RegressionTest {
         assertEquals("preserved", db.listKbs().single().name)
         val c = chat(); val id = db.addMessage(c, "user", "upgraded")
         assertEquals(id, db.historyTo(c, id).single().id)
-        assertEquals(20, db.readableDatabase.version)
+        assertEquals(21, db.readableDatabase.version)
         assertNotNull(db.chatRevision(c))
     }
     @Test fun ancestorTraversalExcludesSiblingAndFutureAndHandlesCycles() {
-        fun row(id: Long, parent: Long?) = MessageRow(id, 1, "user", "$id", 0, parent)
-        val rows = listOf(row(1, null), row(2, 1), row(3, 1), row(4, 3))
-        assertEquals(listOf(1L,3L), MessageGraph.ancestors(rows,3).map { it.id })
-        assertEquals(setOf(3L,4L), MessageGraph.descendants(rows,3))
-        assertEquals(2, MessageGraph.ancestors(listOf(row(1,2),row(2,1)),1).size)
+        val c = chat()
+        val root = db.addMessage(c, "user", "root")
+        db.addMessage(c, "assistant", "sibling", root)
+        val target = db.addMessage(c, "assistant", "target", root)
+        db.addMessage(c, "user", "future", target)
+        assertEquals(listOf(root,target), db.historyIdsTo(c, target))
+        assertEquals(2, db.deleteMessageTree(c,target))
+        val cycle = db.addMessage(c, "assistant", "cycle", root)
+        db.writableDatabase.execSQL("UPDATE message SET parent_id=? WHERE id=?", arrayOf(cycle, root))
+        assertEquals(listOf(root,cycle), db.historyIdsTo(c, cycle))
+        assertEquals(3, db.deleteMessageTree(c, cycle))
     }
     @Test fun contextRetainsAttachmentsAndCitationsUseClippedText() {
         val row = MessageRow(1,1,"user","question",0,attachments="""[{"type":"file","name":"a.txt","text":"stored file"}]""")
@@ -252,4 +258,256 @@ class RegressionTest {
             Hybrid.searchMulti(db,listOf(a),"苹果",floatArrayOf(1f),mapOf(a to 2),2))
     }
 
+
+    @Test fun logsDropTextAndUpgradePurgesOldExtractsWithoutLosingHistory() {
+        val c = chat()
+        val id = db.addMessage(c, "user", "原文")
+        db.writableDatabase.execSQL("INSERT INTO debug_log(kind,message_id,detail,created_at) VALUES('send',?,'旧摘录',1)", arrayOf(id))
+        db.writableDatabase.version = 20
+        db.close()
+        db = Db(context, cipher)
+        assertNull(db.listLogs().single().detail)
+        assertEquals("原文", db.messages(c).single().content)
+        for (event in listOf("send", "regenerate", "switch_model", "edit", "delete")) {
+            db.log(event, id, null, "附件中的内容")
+        }
+        db.deleteChat(c)
+        assertTrue(db.listLogs().all { it.detail == null })
+    }
+
+    @Test fun regenerateRequiresTheOriginalQuestionEvenAfterReparentAndBranch() {
+        val c = chat()
+        val first = db.addMessage(c, "user", "第一问")
+        val a = db.addMessage(c, "assistant", "第一答", first)
+        val q = db.addMessage(c, "user", "第二问", a)
+        val b = db.addMessage(c, "assistant", "第二答", q)
+        assertEquals(q, db.questionForReply(c, b)?.id)
+        assertNull(db.questionForReply(chat(), b))
+        db.deleteMessage(q)
+        assertNull(db.questionForReply(c, b))
+        db.deleteMessage(a)
+        assertEquals(first, db.messages(c).last().parentId)
+        assertNull(db.questionForReply(c, b))
+        val branch = db.branchChat(db.chatById(c)!!, b)
+        assertNull(db.questionForReply(branch, db.messages(branch).last().id))
+    }
+
+    @Test fun longBranchUsesPagedBodiesAndFindsQuestionOutsideUiWindow() {
+        val c = chat()
+        val q = db.addMessage(c, "user", "outside")
+        val sibling = db.addMessage(c, "assistant", "sibling", q)
+        var end = q
+        db.writableDatabase.beginTransaction()
+        try {
+            repeat(3000) {
+                end = db.addMessage(c, if (it % 2 == 0) "assistant" else "user", "长内容".repeat(128), end)
+            }
+            db.writableDatabase.setTransactionSuccessful()
+        } finally { db.writableDatabase.endTransaction() }
+        val ids = db.historyIdsTo(c, end)
+        assertEquals(3001, ids.size)
+        assertFalse(sibling in ids)
+        assertEquals(q, ids.first())
+        assertEquals(end, ids.last())
+        val recent = db.messages(c, 100)
+        val older = db.messages(c, 100, recent.first().id)
+        assertEquals(200, (older + recent).distinctBy { it.id }.size)
+        assertEquals(recent, db.messagesByIds(c, ids.takeLast(100)))
+        val lastReply = db.addMessage(c, "assistant", "new", q)
+        assertEquals("outside", db.questionForReply(c, lastReply)?.content)
+        assertEquals(listOf(q, lastReply), db.historyIdsTo(c, lastReply))
+    }
+
+    @Test fun onlyEditedTurnAndSummariesOnThatPathExpire() {
+        val c = chat()
+        val q = db.addMessage(c, "user", "q")
+        val sibling = db.addMessage(c, "assistant", "other", q)
+        val a = db.addMessage(c, "assistant", "a", q)
+        val next = db.addMessage(c, "user", "new", a)
+        val b = db.addMessage(c, "assistant", "b", next)
+        for (id in listOf(sibling, a, b)) db.addTurnMemory(c, id, "turn", floatArrayOf(1f))
+        db.addSummary(c, a, "summary")
+        db.updateMessageContent(sibling, "edited")
+        assertEquals("summary", db.latestSummary(c)?.text)
+        assertEquals(setOf(a,b), db.listTurnMemories(c).map { it.messageId }.toSet())
+        db.deleteMessage(next)
+        assertEquals("summary", db.latestSummary(c)?.text)
+        assertEquals(a, db.listTurnMemories(c).single().messageId)
+        db.updateMessageContent(q, "change")
+        assertNull(db.latestSummary(c))
+        assertTrue(db.listTurnMemories(c).isEmpty())
+    }
+
+    @Test fun chatChoiceBindsSpecificProviderAndDetectsChanges() {
+        val a = db.addCloudModel("chat","A","https://a.test/v1","key","m",null)
+        db.addCloudModel("chat","B","https://b.test/v1","key","m",null)
+        val choice = ModelPrefs.Choice("cloud:" + a,"https://a.test/v1","m")
+        assertEquals(a, ModelPrefs.resolveChat(db, choice.selection, choice)?.id)
+        db.updateCloudModel(a, "A", "https://b.test/v1", "key","m", null)
+        assertThrows(IllegalStateException::class.java) { ModelPrefs.resolveChat(db, choice.selection, choice) }
+        db.deleteCloudModel(a)
+        assertThrows(IllegalStateException::class.java) { ModelPrefs.resolveChat(db, choice.selection, choice) }
+    }
+
+    @Test fun offlineBlocksHttpBeforeDnsAndRestoresPreferences() {
+        val id = db.addCloudModel("chat","cloud","https://example.test","secret","model",null)
+        ModelPrefs.setSel(db, ModelPrefs.KEY_CHAT, "cloud:" + id)
+        ModelPrefs.setSel(db, ModelPrefs.KEY_VISION, "cloud:" + id)
+        var resolved = false
+        val client = AppNetwork.client().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                resolved = true
+                error("unexpected request")
+            }
+        }).build()
+        AppNetwork.setOffline(db, true)
+        assertFalse(ModelPrefs.isCloud(ModelPrefs.chatSel(db)))
+        assertFalse(ModelPrefs.isCloud(ModelPrefs.visionSel(db)))
+        assertNull(Llm.loadConfig(db))
+        assertNull(Vision.loadConfig(db))
+        assertThrows(IllegalStateException::class.java) { ModelPrefs.resolveChat(db, "cloud:" + id) }
+        val request = okhttp3.Request.Builder().url("https://example.test/").build()
+        assertThrows(java.io.IOException::class.java) { client.newCall(request).execute() }
+        assertFalse(resolved)
+        AppNetwork.setOffline(db, false)
+        assertEquals("cloud:" + id, ModelPrefs.chatSel(db))
+        assertEquals("model", Llm.loadConfig(db)?.model)
+    }
+
+    @Test fun exactRenderedBudgetKeepsQuestionAndOnlySentCitations() {
+        val q = "保留问题末尾🧪"
+        val candidates = listOf(Hit(1, "large", 1, "x".repeat(300), 1f), Hit(2, "small", 1, "证据", 1f))
+        val render = { rows: List<Pair<String,String>> -> rows.joinToString("|") { it.first + "=" + it.second } }
+        val packed = ContextBuilder.pack("system", listOf("user" to "history".repeat(100)), q, "",
+            candidates, 150, render) { it.length * 2 }
+        assertEquals(listOf(2L), packed.included.map { it.docId })
+        assertTrue(packed.prompt.contains(q) && packed.prompt.contains("[1]《small》"))
+        assertFalse(packed.prompt.contains("large"))
+        assertThrows(IllegalArgumentException::class.java) {
+            ContextBuilder.pack("", emptyList(), q.repeat(400), "", candidates, 150, render) { it.length }
+        }
+        val clipped = ContextBuilder.pack("s", emptyList(), q, "附件".repeat(1000), candidates, 100, render) { it.length }
+        assertTrue(clipped.attachmentClipped && clipped.prompt.contains(q))
+        assertTrue(clipped.prompt.length <= 100)
+    }
+
+    @Test fun cleanupSkipsLiveAndNewFilesAndAbortsOnMalformedReferences() {
+        val old = file("orphan").apply { setLastModified(1000L) }
+        val live = file("used").apply { setLastModified(1000L) }
+        val fresh = file("pending")
+        val c = chat()
+        db.addMessage(c, "user", "keep", attachments = attachment(live))
+        assertEquals(1, db.cleanupAttachments(preview = true).first)
+        assertTrue(old.exists())
+        assertEquals(1, db.cleanupAttachments().first)
+        assertFalse(old.exists())
+        assertTrue(live.exists() && fresh.exists())
+        db.addMessage(c, "user", "unknown", attachments = "[")
+        assertTrue(runCatching { db.cleanupAttachments(before = Long.MAX_VALUE) }.isFailure)
+        assertTrue(live.exists() && fresh.exists())
+    }
+
+    @Test fun encryptedBackupRoundTripRestoresFilesBlobsBranchesAndNoCredentials() {
+        val c = chat()
+        val file = file("中文.jpg").apply { writeBytes(ByteArray(700000) { (it % 255).toByte() }) }
+        val q = db.addMessage(c, "user", "PRIVATE_测试", attachments = attachment(file))
+        val a = db.addMessage(c, "assistant", "A", q)
+        val branch = db.branchChat(db.chatById(c)!!, a)
+        db.addTurnMemory(c, a, "memory", floatArrayOf(0.5f))
+        db.setChatLorebooks(c, listOf(db.createLorebook("book")))
+        val model = db.addCloudModel("chat", "A", "https://example.test", "secret", "model", null)
+        db.setSetting("llm_key", "secret")
+        val kb = db.createKb("知识库")
+        val doc = db.addDoc(kb, "note")
+        val source = File(context.filesDir, "docs/a.txt").apply { parentFile!!.mkdirs(); writeText("中文") }
+        db.setDocSource(doc, source.absolutePath)
+        db.setDocStatus(doc, "ready")
+        db.addChunks(kb,doc,listOf(Triple(1,"chunk",floatArrayOf(1f, 0.25f))))
+        val secret = "备份口令123456".toCharArray()
+        val out = java.io.ByteArrayOutputStream()
+        DataBackup.export(context, db, secret, out)
+        val bytes = out.toByteArray()
+        assertFalse(String(bytes, Charsets.ISO_8859_1).contains("PRIVATE_"))
+        db.deleteChat(c)
+        db.deleteChat(branch)
+        db.deleteKb(kb)
+        db.log("copy", null, null)
+        val p = DataBackup.preview(context,db,secret,bytes.inputStream())
+        assertEquals(4L,p.messages)
+        assertEquals(0,p.missing)
+        assertNull(db.chatById(c))
+        DataBackup.restore(context,db,p)
+        assertEquals("PRIVATE_测试", db.questionForReply(c,a)?.content)
+        assertEquals("memory",db.listTurnMemories(c).single().text)
+        assertEquals(1,db.chatLoreIds(c).size)
+        assertEquals(700000L,file.length())
+        assertEquals("中文",source.readText())
+        assertArrayEquals(floatArrayOf(1f,0.25f),db.chunksOfKb(kb).single().emb,0f)
+        assertNull(db.getSetting("llm_key"))
+        assertEquals("",db.cloudModelById(model)?.apiKey)
+        assertTrue(db.listLogs().isEmpty() && AppNetwork.offline(db))
+        db.deleteChat(c)
+        assertTrue(file.exists())
+        db.deleteChat(branch)
+        assertFalse(file.exists())
+    }
+
+    @Test fun invalidBackupsCannotReplaceCurrentData() {
+        val c = chat()
+        val f = file("keep.txt")
+        db.addMessage(c, "user", "preserve", attachments = attachment(f))
+        val out = java.io.ByteArrayOutputStream()
+        val pass = "12345678".toCharArray()
+        DataBackup.export(context,db,pass,out)
+        val original = out.toByteArray()
+        val changed = original.copyOf().also { it[it.lastIndex - 20] = (it[it.lastIndex - 20].toInt() xor 1).toByte() }
+        for ((bytes, password) in listOf(original to "bad-password".toCharArray(), changed to pass,
+            original.copyOf(original.size - 20) to pass, (original + 1.toByte()) to pass)) {
+            assertTrue(runCatching { DataBackup.preview(context, db, password, bytes.inputStream()) }.isFailure)
+            assertEquals("preserve",db.messages(c).single().content)
+            assertEquals("fixture",f.readText())
+        }
+    }
+
+    @Test fun recoveryRevertsInterruptedSwapAndPreservesCommittedFiles() {
+        val base = context.filesDir
+        val old = File(base, ".restore-old").apply { mkdirs() }
+        val token = File(old, "id")
+        token.writeText("unfinished")
+        File(old, "attachments/keep").apply { parentFile!!.mkdirs(); writeText("old") }
+        val current = file("keep")
+        DataBackup.recover(base,db.writableDatabase)
+        assertEquals("old", current.readText())
+        assertFalse(old.exists())
+        old.mkdirs()
+        token.writeText("completed")
+        File(old,"attachments/keep").apply { parentFile!!.mkdirs(); writeText("obsolete") }
+        db.setSetting("backup_restore_id","completed")
+        current.writeText("restored")
+        DataBackup.recover(base,db.writableDatabase)
+        assertEquals("restored", current.readText())
+        assertFalse(old.exists())
+    }
+
+    @Test fun restoreRequiresSeparateConsentForMissingSourceAndRejectsActiveImports() {
+        val c = chat()
+        val f = file("gone")
+        db.addMessage(c, "user", "preserve", attachments = attachment(f))
+        f.delete()
+        val out = java.io.ByteArrayOutputStream()
+        val pass = "12345678".toCharArray()
+        DataBackup.export(context,db,pass,out)
+        DataBackup.preview(context,db,pass,out.toByteArray().inputStream()).use { p ->
+            assertEquals(1, p.missing)
+            assertThrows(IllegalStateException::class.java) { DataBackup.restore(context,db,p) }
+            val doc = db.addDoc(db.createKb("active"), "pending")
+            db.setDocSource(doc,"/pending")
+            assertThrows(IllegalStateException::class.java) { DataBackup.restore(context,db,p, true) }
+            assertNotNull(db.docById(doc))
+            db.setDocStatus(doc,"failed")
+            DataBackup.restore(context,db,p,true)
+            assertNull(db.docById(doc))
+            assertEquals("preserve", db.messages(c).single().content)
+        }
+    }
 }

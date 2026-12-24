@@ -1,6 +1,5 @@
 package io.dsh.localkb
 
-import android.content.Context
 
 /** 三类模型的“当前使用”选择。格式：local:<catalogId> / cloud:<cloudModelId>。 */
 object ModelPrefs {
@@ -16,10 +15,20 @@ object ModelPrefs {
     fun sel(db: Db, key: String, fallback: String): String =
         db.getSetting(key)?.takeIf { it.isNotBlank() } ?: fallback
 
-    fun setSel(db: Db, key: String, value: String) = db.setSetting(key, value)
+    fun setSel(db: Db, key: String, value: String) {
+        if (isCloud(value)) require(!AppNetwork.offline(db)) { "请先关闭本地离线模式" }
+        else db.setSetting(key + "_local", value)
+        db.setSetting(key, value)
+    }
 
-    fun chatSel(db: Db): String = sel(db, KEY_CHAT, DEFAULT_CHAT)
-    fun visionSel(db: Db): String = sel(db, KEY_VISION, DEFAULT_VISION)
+    private fun active(db: Db, key: String, fallback: String): String {
+        val selected = sel(db, key, fallback)
+        if (!isCloud(selected) || !AppNetwork.offline(db)) return selected
+        return sel(db, key + "_local", fallback).takeIf { localModel(it) != null } ?: fallback
+    }
+
+    fun chatSel(db: Db) = active(db, KEY_CHAT, DEFAULT_CHAT)
+    fun visionSel(db: Db) = active(db, KEY_VISION, DEFAULT_VISION)
     fun embedSel(db: Db): String = sel(db, KEY_EMBED, DEFAULT_EMBED)
 
     fun isCloud(sel: String) = sel.startsWith("cloud:")
@@ -31,7 +40,22 @@ object ModelPrefs {
 
     /** 选中的云端模型配置；若不是云端选择或记录缺失则返回 null。 */
     fun cloudModel(db: Db, sel: String): CloudModel? =
-        if (isCloud(sel)) cloudId(sel)?.let { db.cloudModelById(it) } else null
+        if (isCloud(sel) && !AppNetwork.offline(db)) cloudId(sel)?.let { db.cloudModelById(it) } else null
+
+    data class Choice(val selection: String, val endpoint: String, val model: String)
+    fun resolveChat(db: Db, selection: String, choice: Choice? = null): CloudModel? {
+        if (!isCloud(selection)) {
+            require(localModel(selection)?.type == Catalog.TYPE_CHAT) { "本地聊天模型无效" }
+            return null
+        }
+        check(!AppNetwork.offline(db)) { "本地离线模式已开启" }
+        val row = cloudModel(db, selection)
+        check(row != null && row.type == Catalog.TYPE_CHAT && row.baseUrl.isNotBlank() && row.model.isNotBlank() &&
+            (choice == null || choice == Choice(selection, row.baseUrl, row.model))) {
+            "所选云端模型已删除或修改，请重新选择"
+        }
+        return row
+    }
 
     /** 把选中的云端配置同步到旧设置键（供旧代码/兼容读取）。 */
     fun syncLegacy(db: Db, chatSel: String, visionSel: String) {

@@ -136,22 +136,6 @@ object LocalLlm {
         return s.trim()
     }
 
-    /** 保守估算 token：CJK 约 1 字 1 token，ASCII 约 4 字符 1 token。 */
-    fun estimateTokens(text: String): Int {
-        var tokens = 0.0
-        var asciiRun = 0
-        for (ch in text) {
-            if (ch.code < 128) {
-                asciiRun++
-            } else {
-                tokens += asciiRun / 4.0 + 1.0
-                asciiRun = 0
-            }
-        }
-        tokens += asciiRun / 4.0
-        return tokens.toInt() + 1
-    }
-
     /** ChatML 兜底（模型没有自带模板时用）。 */
     private fun chatMl(messages: List<Pair<String, String>>): String {
         val sb = StringBuilder()
@@ -175,50 +159,6 @@ object LocalLlm {
     }
 
     /**
-     * 在 n_ctx 内组装提示词：优先当前问题，再系统提示，最后按新→旧追加历史。
-     * 超预算时整轮丢弃历史（绝不切断对话结构），仍超长才截断问题本身。
-     */
-    private fun buildPrompt(
-        system: String,
-        history: List<Pair<String, String>>,
-        user: String,
-        maxTokens: Int,
-    ): String {
-        val budget = N_CTX - maxTokens - SAFETY
-        var question = user
-        var kept = history.takeLast(12)
-
-        fun assemble(q: String): List<Pair<String, String>> {
-            val msgs = ArrayList<Pair<String, String>>()
-            if (system.isNotBlank()) msgs.add("system" to system)
-            msgs.addAll(kept)
-            msgs.add("user" to q)
-            return msgs
-        }
-
-        // 1) 整轮丢弃历史，直到装得下
-        while (true) {
-            val promptLen = runCatching { nativeTokenCount(handle, render(assemble(question))) }
-                .getOrDefault(-1)
-            if (promptLen in 0..budget) return render(assemble(question))
-            val promptLenByEstimate = estimateTokens(render(assemble(question)))
-            if (promptLen < 0 && promptLenByEstimate <= budget) return render(assemble(question))
-            if (kept.isEmpty()) break
-            kept = kept.drop(1)
-            Log.i("LocalLlm", "prompt over budget ($promptLen), dropped oldest history, left=${kept.size}")
-        }
-
-        // 2) 历史清空仍超长 → 截断问题
-        var guard = 0
-        while (estimateTokens(render(assemble(question))) > budget && guard < 6) {
-            val keep = (question.length * 3 / 4).coerceAtLeast(200)
-            question = question.take(keep) + "\n…（内容过长已截断）"
-            guard++
-        }
-        return render(assemble(question))
-    }
-
-    /**
      * 本地对话。onToken 会在生成过程中被反复调用（在调用线程上），可用于流式显示。
      */
     @Synchronized
@@ -232,6 +172,9 @@ object LocalLlm {
         modelFile: java.io.File? = null,
         params: GenParams? = null,
         cancelled: () -> Boolean = { false },
+        passages: List<Hit> = emptyList(),
+        attachment: String = "",
+        onPacked: (ContextBuilder.Packed) -> Unit = {},
         onToken: ((String) -> Boolean)? = null,
     ): Result<String> {
         if (cancelled()) return Result.failure(java.util.concurrent.CancellationException("已停止生成"))
@@ -247,28 +190,23 @@ object LocalLlm {
         }
         if (cancelled()) return Result.failure(java.util.concurrent.CancellationException("已停止生成"))
         val extraStops = (templateStops.toList() + effective.stop).filter { it.isNotEmpty() }.distinct().toTypedArray()
-        val prompt = buildPrompt(system, history, user, tokenLimit)
+        val packed = runCatching {
+            ContextBuilder.pack(system, history, user, attachment, passages, N_CTX - tokenLimit - SAFETY, ::render) {
+                nativeTokenCount(handle, it)
+            }
+        }.getOrElse { return Result.failure(it) }
+        if (cancelled()) return Result.failure(java.util.concurrent.CancellationException("已停止生成"))
+        onPacked(packed)
+        val prompt = packed.prompt
         val sink = object : TokenSink {
             override fun onToken(text: String): Boolean = !cancelled() && (onToken?.invoke(text) ?: true)
         }
         val t0 = System.currentTimeMillis()
         val out = runCatching {
             nativeGenerate(handle, prompt, tokenLimit, effective.temperature.toFloat(), effective.topP.toFloat(), effective.topK, effective.repPenalty.toFloat(), sink, extraStops)
-        }.getOrDefault("")
-
-        // native 返回空：可能是提示词超长（已被拒绝）或解码失败，缩减历史重试一次
-        if (out.isBlank() && !cancelled()) {
-            Log.w("LocalLlm", "empty output, retrying with half history")
-            val retryPrompt = buildPrompt(system, history.takeLast(history.size / 2), user, tokenLimit)
-            val second = runCatching {
-                nativeGenerate(handle, retryPrompt, tokenLimit, effective.temperature.toFloat(), effective.topP.toFloat(), effective.topK, effective.repPenalty.toFloat(), sink, extraStops)
-            }.getOrDefault("")
-            val elapsed = System.currentTimeMillis() - t0
-            Log.i("LocalLlm", "retry generated ${second.length} chars in ${elapsed}ms")
-            return Result.success(sanitize(second))
-        }
-
+        }.getOrElse { return Result.failure(it) }
         val clean = sanitize(out)
+        if (clean.isBlank() && !cancelled()) return Result.failure(IllegalStateException("本地模型未能生成回答，请检查模型或缩短输入"))
         val elapsed = System.currentTimeMillis() - t0
         Log.i("LocalLlm", "generated ${clean.length} chars in ${elapsed}ms")
         return Result.success(clean)

@@ -2,7 +2,6 @@ package io.dsh.localkb
 
 import android.content.Context
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -43,7 +42,7 @@ class StreamCanceller {
 }
 
 object Llm {
-    private val client = OkHttpClient.Builder()
+    private val client = AppNetwork.client()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
@@ -185,58 +184,7 @@ object Llm {
         return stream(config, messages, temperature, onDelta, canceller, params)
     }
 
-    fun answerStream(
-        config: Config,
-        question: String,
-        hits: List<Hit>,
-        onDelta: (String) -> Unit,
-        canceller: StreamCanceller? = null,
-        params: GenParams? = null,
-    ): Result<String> {
-        val ctx = StringBuilder()
-        hits.forEachIndexed { i, h ->
-            ctx.append("[").append(i + 1).append("]《").append(h.docName).append("》第")
-                .append(h.page).append("页\n").append(h.text).append("\n\n")
-        }
-        val sys = "你是一个严谨的知识库助手。只能依据给定的资料片段回答；" +
-                "如果资料不足，直接说“资料中没有提到”。回答末尾用 [1][2] 标注引用的片段。"
-        val messages = JSONArray()
-        messages.put(JSONObject().put("role", "system").put("content", sys))
-        messages.put(
-            JSONObject().put("role", "user")
-                .put("content", "资料片段：\n" + ctx + "\n问题：" + question)
-        )
-        return stream(config, messages, params?.temperature ?: 0.2, onDelta, canceller, params)
-    }
-
-    fun answerStreamCustom(
-        config: Config,
-        system: String,
-        question: String,
-        hits: List<Hit>,
-        onDelta: (String) -> Unit,
-        canceller: StreamCanceller? = null,
-        params: GenParams? = null,
-    ): Result<String> {
-        val ctx = StringBuilder()
-        hits.forEachIndexed { i, h ->
-            ctx.append("[").append(i + 1).append("]《").append(h.docName).append("》第")
-                .append(h.page).append("页\n").append(h.text).append("\n\n")
-        }
-        val messages = JSONArray()
-        messages.put(JSONObject().put("role", "system").put("content", system))
-        messages.put(
-            JSONObject().put("role", "user")
-                .put("content", "资料片段：\n" + ctx + "\n问题：" + question)
-        )
-        return stream(config, messages, params?.temperature ?: 0.2, onDelta, canceller, params)
-    }
-
     fun answer(config: Config, question: String, hits: List<Hit>): Result<String> = runCatching {
-        val ctx = StringBuilder()
-        hits.forEachIndexed { i, h ->
-            ctx.append("[${i + 1}]《${h.docName}》第${h.page}页\n${h.text}\n\n")
-        }
         val sys = "你是一个严谨的知识库助手。只能依据给定的资料片段回答；" +
                 "如果资料不足，直接说“资料中没有提到”。回答末尾用 [1][2] 标注引用的片段。"
 
@@ -244,7 +192,7 @@ object Llm {
         messages.put(JSONObject().put("role", "system").put("content", sys))
         messages.put(
             JSONObject().put("role", "user")
-                .put("content", "资料片段：\n$ctx\n问题：$question")
+                .put("content", ContextBuilder.question(question, hits))
         )
         val body = JSONObject()
             .put("model", config.model)

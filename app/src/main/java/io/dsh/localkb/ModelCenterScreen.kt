@@ -44,6 +44,7 @@ private val TABS = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
+    val offline = remember { AppNetwork.offline(db) }
     var tabIndex by remember { mutableStateOf(0) }
     val type = TABS[tabIndex].first
 
@@ -124,6 +125,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(vertical = 12.dp)
             ) {
+                if (offline) item { Text("本地离线模式已开启，云端调用和下载已暂停", color = AppColors.muted) }
                 if (type != Catalog.TYPE_EMBED) {
                     item { SectionTitle("云端模型") }
                 }
@@ -159,7 +161,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                 if (selected) {
                                     Chip("使用中", AppColors.accent)
                                 } else {
-                                    TextButton(onClick = { applySelection("cloud:${cm.id}") }) { Text("使用", fontSize = 12.sp) }
+                                    TextButton(enabled = !offline, onClick = { applySelection("cloud:${cm.id}") }) { Text("使用", fontSize = 12.sp) }
                                 }
                                 IconButton(onClick = { editCloud = cm }, modifier = Modifier.size(32.dp)) {
                                     Icon(Icons.Filled.Edit, "编辑", tint = AppColors.muted, modifier = Modifier.size(16.dp))
@@ -213,7 +215,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                     }
                                 }
                                 !installed -> {
-                                    Button(
+                                    Button(enabled = !offline,
                                         onClick = {
                                             val cancel = StreamCanceller()
                                             downloads[m.id] = cancel
@@ -228,7 +230,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                                 installing = installing - m.id
                                                 progress = progress - m.id
                                                 if (r.isFailure) {
-                                                    db.log("model_download_failed", null, m.id, r.exceptionOrNull()?.message?.take(120))
+                                                    db.log("model_download_failed", null, m.id)
                                                 } else {
                                                     tick++
                                                 }

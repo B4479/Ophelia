@@ -482,6 +482,7 @@ object LoreSticky {
         map.getOrPut(chatId) { mutableSetOf() }.addAll(ids)
     }
     @Synchronized fun set(chatId: Long): Set<Long> = map[chatId]?.toSet() ?: emptySet()
+    @Synchronized fun clearAll() = map.clear()
     @Synchronized fun clear(chatId: Long) { map.remove(chatId) }
 }
 

@@ -28,4 +28,69 @@ object ContextBuilder {
         }
         return included
     }
+
+    fun question(text: String, hits: List<Hit>): String {
+        if (hits.isEmpty()) return text
+        return "问题：" + text + "\n\n资料片段：\n" + hits.mapIndexed { i, h ->
+            "[" + (i + 1) + "]《" + h.docName + "》第" + h.page + "段\n" + h.text
+        }.joinToString("\n\n")
+    }
+
+    data class Packed(val prompt: String, val included: List<Hit>, val attachmentClipped: Boolean)
+
+    /** 按实际套用聊天模板后的令牌数分配预算，绝不裁掉问题。 */
+    fun pack(
+        system: String, history: List<Pair<String, String>>, user: String, attachment: String,
+        candidates: List<Hit>, budget: Int, render: (List<Pair<String, String>>) -> String,
+        count: (String) -> Int
+    ): Packed {
+        var prefix = ""
+        var extra = ""
+        var prior = emptyList<Pair<String, String>>()
+        val hits = mutableListOf<Hit>()
+        fun assemble() = render(buildList {
+            if (prefix.isNotBlank()) add("system" to prefix)
+            addAll(prior)
+            add("user" to question(user + extra, hits))
+        })
+        fun fits(): Boolean {
+            val n = count(assemble())
+            check(n > 0) { "模型无法计算上下文长度，请检查模型文件" }
+            return n <= budget
+        }
+        require(fits()) { "问题超出本地模型上下文，请缩短问题或降低最大输出长度" }
+        fun fitText(text: String, set: (String) -> Unit) {
+            if (text.isEmpty()) return
+            set(text)
+            if (fits()) return
+            var lo = 0
+            var hi = text.length
+            while (hi - lo > 1) {
+                val mid = (lo + hi) / 2
+                set(PromptPolicy.trim(text, mid))
+                if (fits()) lo = mid else hi = mid
+            }
+            set(PromptPolicy.trim(text, lo))
+        }
+        fitText(system) { prefix = it }
+        fitText(attachment) { extra = it }
+        if (attachment.isNotBlank()) require(extra.length >= minOf(attachment.length, 32)) {
+            "上下文不足以读取附件，请缩短问题或降低最大输出长度"
+        }
+        for (hit in candidates) {
+            hits.add(hit)
+            if (!fits()) hits.removeAt(hits.lastIndex)
+        }
+        // 只保留从用户发言开始的完整历史。
+        val recent = history.takeLast(12)
+        for (i in recent.indices) {
+            if (recent[i].first != "user") continue
+            prior = recent.drop(i)
+            if (fits()) break
+            prior = emptyList()
+        }
+        val prompt = assemble()
+        check(count(prompt) in 1..budget) { "上下文超限，请缩短问题" }
+        return Packed(prompt, hits.toList(), extra != attachment)
+    }
 }

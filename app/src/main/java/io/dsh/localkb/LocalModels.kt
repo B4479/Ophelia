@@ -1,7 +1,6 @@
 package io.dsh.localkb
 
 import android.content.Context
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -94,7 +93,7 @@ object LocalModels {
         val dest = file(context, spec)
         val part = File(dest.parentFile, dest.name + ".part")
 
-        val client = OkHttpClient.Builder()
+        val client = AppNetwork.client()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .build()

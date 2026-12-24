@@ -72,6 +72,7 @@ data class MessageRow(
     val edited: Boolean = false,
     val citations: String? = null,
     val attachments: String? = null,
+    val detached: Boolean = false,
 )
 
 data class DebugLogRow(
@@ -168,9 +169,10 @@ const val MODE_ALWAYS = "always"
 const val MODE_KEYWORD = "keyword"
 const val MODE_VECTOR = "vector"
 
-class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 20) {
+class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 21) {
 
-    private val attachmentRoot = java.io.File(context.applicationContext.filesDir, "attachments").canonicalFile
+    private val base = context.applicationContext.filesDir
+    private val attachmentRoot = java.io.File(base, "attachments").canonicalFile
 
     private fun <T> transaction(block: (SQLiteDatabase) -> T): T {
         val database = writableDatabase
@@ -235,6 +237,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
         if (db.isReadOnly) return
+        if (java.io.File(base, ".restore-old").exists()) DataBackup.recover(base, db)
         val migrated = db.rawQuery("SELECT v FROM setting WHERE k='credentials_encrypted_v1'", null)
             .use { it.moveToFirst() && it.getString(0) == "1" }
         if (migrated) return
@@ -361,9 +364,30 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_memory_chat ON turn_memory(chat_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chunk_doc_page ON chunk(doc_id,page)")
         db.execSQL("INSERT OR IGNORE INTO chat_lore(chat_id,book_id) SELECT id,lorebook_id FROM chat WHERE lorebook_id IS NOT NULL")
-        // 所有删除/编辑入口都使派生记忆失效，包括未来新增的入口。
-        db.execSQL("CREATE TRIGGER IF NOT EXISTS message_edit_memory AFTER UPDATE OF content,attachments ON message BEGIN DELETE FROM turn_memory WHERE chat_id=OLD.chat_id; DELETE FROM chat_summary WHERE chat_id=OLD.chat_id; UPDATE chat SET revision=revision+1 WHERE id=OLD.chat_id; END")
-        db.execSQL("CREATE TRIGGER IF NOT EXISTS message_delete_memory AFTER DELETE ON message BEGIN DELETE FROM turn_memory WHERE chat_id=OLD.chat_id; DELETE FROM chat_summary WHERE chat_id=OLD.chat_id; UPDATE chat SET revision=revision+1 WHERE id=OLD.chat_id; END")
+        ensureColumn(db, "message", "detached", "INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_parent ON message(chat_id,parent_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_turn_message ON turn_memory(chat_id,message_id)")
+        // 删除前仍可判断原问题和摘要的祖先链。保留其它轮次和兄弟分支。
+        for ((name, event) in listOf("edit" to "UPDATE OF content,attachments", "delete" to "DELETE")) {
+            db.execSQL("DROP TRIGGER IF EXISTS message_${name}_memory")
+            db.execSQL("""
+                CREATE TRIGGER message_${name}_memory BEFORE $event ON message BEGIN
+                    DELETE FROM turn_memory WHERE chat_id=OLD.chat_id AND
+                        (message_id=OLD.id OR message_id IN (
+                            SELECT id FROM message WHERE chat_id=OLD.chat_id AND parent_id=OLD.id
+                            AND role='assistant' AND OLD.role='user'));
+                    DELETE FROM chat_summary WHERE chat_id=OLD.chat_id AND covered_to>=OLD.id AND (
+                        OLD.id IN (
+                            WITH RECURSIVE path(id) AS (
+                                SELECT covered_to UNION SELECT m.parent_id FROM message m JOIN path p ON m.id=p.id
+                                WHERE m.chat_id=OLD.chat_id AND m.parent_id IS NOT NULL
+                            ) SELECT id FROM path
+                        ) OR NOT EXISTS(SELECT 1 FROM message WHERE chat_id=OLD.chat_id AND parent_id IS NOT NULL)
+                    );
+                    UPDATE chat SET revision=revision+1 WHERE id=OLD.chat_id;
+                END
+            """.trimIndent())
+        }
         db.execSQL("CREATE TRIGGER IF NOT EXISTS message_chat_guard BEFORE INSERT ON message WHEN NOT EXISTS(SELECT 1 FROM chat WHERE id=NEW.chat_id) BEGIN SELECT RAISE(ABORT,'chat no longer exists'); END")
         db.execSQL("CREATE TRIGGER IF NOT EXISTS message_parent_guard BEFORE INSERT ON message WHEN NEW.parent_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM message WHERE id=NEW.parent_id AND chat_id=NEW.chat_id) BEGIN SELECT RAISE(ABORT,'invalid message parent'); END")
     }
@@ -371,6 +395,12 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // SQLiteOpenHelper 在升级事务中执行；补列按依赖顺序运行，异常会回滚。
         ensureCurrentSchema(db)
+        if (oldVersion < 21) {
+            db.execSQL("UPDATE debug_log SET detail=NULL")
+            db.execSQL("""UPDATE message SET detached=1 WHERE role='assistant' AND NOT EXISTS(
+                SELECT 1 FROM message q WHERE q.id=message.parent_id AND q.chat_id=message.chat_id
+                AND q.role='user' AND q.deleted=0)""")
+        }
         if (oldVersion < 20) {
             db.delete("turn_memory", null, null)
             db.delete("chat_summary", null, null)
@@ -586,12 +616,15 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         writableDatabase.delete("turn_memory", "chat_id=?", arrayOf(chatId.toString()))
     }
 
-    fun latestSummary(chatId: Long): ChatSummary? {
+    fun latestSummary(chatId: Long, ancestors: Set<Long>? = null): ChatSummary? {
         readableDatabase.rawQuery(
-            "SELECT covered_to,text FROM chat_summary WHERE chat_id=? ORDER BY covered_to DESC, id DESC LIMIT 1",
+            "SELECT covered_to,text FROM chat_summary WHERE chat_id=? ORDER BY covered_to DESC, id DESC",
             arrayOf(chatId.toString())
         ).use { c ->
-            if (c.moveToNext()) return ChatSummary(c.getLong(0), c.getString(1))
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                if (ancestors == null || id in ancestors) return ChatSummary(id, c.getString(1))
+            }
         }
         return null
     }
@@ -608,26 +641,6 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         }
         writableDatabase.insertOrThrow("chat_summary", null, cv)
         Unit
-    }
-
-    fun messagesBetween(chatId: Long, afterId: Long, beforeIdExclusive: Long): List<MessageRow> {
-        val out = ArrayList<MessageRow>()
-        readableDatabase.rawQuery(
-            "SELECT id,chat_id,role,content,created_at,parent_id,model,edited,citations,attachments FROM message " +
-                "WHERE chat_id=? AND deleted=0 AND id>? AND id<? AND role IN ('user','assistant') ORDER BY id ASC",
-            arrayOf(chatId.toString(), afterId.toString(), beforeIdExclusive.toString())
-        ).use { c ->
-            while (c.moveToNext()) {
-                out.add(
-                    MessageRow(
-                        c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getLong(4),
-                        if (c.isNull(5)) null else c.getLong(5), c.getString(6), c.getInt(7) == 1,
-                        c.getString(8), c.getString(9)
-                    )
-                )
-            }
-        }
-        return out
     }
 
     fun countChatsUsingLorebook(id: Long): Int {
@@ -863,11 +876,11 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     fun deleteChat(id: Long) {
         LoreSticky.clear(id)
         val deleted = transaction { database ->
-            val rows = messages(id, Int.MAX_VALUE)
+            val rows = attachmentRows(id)
+            database.delete("chat_summary", "chat_id=?", arrayOf(id.toString()))
             database.delete("message", "chat_id=?", arrayOf(id.toString()))
             database.delete("chat_lore", "chat_id=?", arrayOf(id.toString()))
             database.delete("turn_memory", "chat_id=?", arrayOf(id.toString()))
-            database.delete("chat_summary", "chat_id=?", arrayOf(id.toString()))
             database.delete("setting", "k=?", arrayOf("gen_chat_$id"))
             database.delete("chat", "id=?", arrayOf(id.toString()))
             rows
@@ -908,20 +921,36 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         writableDatabase.update("message", cv, "id=?", arrayOf(id.toString()))
     }
 
-    private fun messageById(id: Long): MessageRow? {
-        val chatId = readableDatabase.rawQuery("SELECT chat_id FROM message WHERE id=?", arrayOf(id.toString())).use {
-            if (it.moveToFirst()) it.getLong(0) else null
-        } ?: return null
-        return messages(chatId, Int.MAX_VALUE).firstOrNull { it.id == id }
-    }
+    private val messageFields = "id,chat_id,role,content,created_at,parent_id,model,edited,citations,attachments,detached"
+
+    private fun queryMessages(sql: String, vararg args: Any): List<MessageRow> =
+        readableDatabase.rawQuery(sql, args.map { it.toString() }.toTypedArray()).use { c ->
+            buildList {
+                while (c.moveToNext()) add(MessageRow(
+                    c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getLong(4),
+                    if (c.isNull(5)) null else c.getLong(5), c.getString(6), c.getInt(7) == 1,
+                    c.getString(8), c.getString(9), c.getInt(10) == 1
+                ))
+            }
+        }
+
+    private fun messageById(id: Long) = queryMessages(
+        "SELECT $messageFields FROM message WHERE id=? AND deleted=0", id).singleOrNull()
+
+    fun questionForReply(chatId: Long, replyId: Long): MessageRow? = queryMessages(
+        """SELECT $messageFields FROM message WHERE chat_id=? AND deleted=0 AND role='user'
+           AND id=(SELECT parent_id FROM message WHERE chat_id=? AND id=? AND role='assistant'
+           AND deleted=0 AND detached=0)""", chatId, chatId, replyId).singleOrNull()
 
     fun deleteMessage(id: Long) {
         messageById(id)?.let { LoreSticky.clear(it.chatId) }
         val deleted = transaction { database ->
             val row = messageById(id) ?: return@transaction emptyList<MessageRow>()
-            val reparent = ContentValues().apply { put("parent_id", row.parentId) }
-            database.update("message", reparent, "chat_id=? AND parent_id=?", arrayOf(row.chatId.toString(), id.toString()))
             database.delete("message", "id=?", arrayOf(id.toString()))
+            // 仅修改树的展示路径，不能将留下的回答重新绑定到更早的问题。
+            database.execSQL("""UPDATE message SET parent_id=?,
+                detached=CASE WHEN role='assistant' THEN 1 ELSE detached END
+                WHERE chat_id=? AND parent_id=?""", arrayOf(row.parentId, row.chatId, id))
             listOf(row)
         }
         cleanDeletedAttachments(deleted)
@@ -931,36 +960,90 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     fun deleteMessageTree(chatId: Long, id: Long): Int {
         LoreSticky.clear(chatId)
         val deleted = transaction { database ->
-            val all = messages(chatId, Int.MAX_VALUE)
-            val ids = MessageGraph.descendants(all, id)
-            val rows = all.filter { it.id in ids }
-            rows.chunked(400).forEach { part ->
+            val tree = """WITH RECURSIVE tree(id) AS (
+                SELECT id FROM message WHERE id=? AND chat_id=?
+                UNION SELECT m.id FROM message m JOIN tree ON m.parent_id=tree.id WHERE m.chat_id=?
+            ) SELECT id FROM tree"""
+            val ids = readableDatabase.rawQuery(tree, arrayOf(id.toString(), chatId.toString(), chatId.toString())).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getLong(0)) }
+            }
+            val rows = attachmentRows(chatId).filter { it.id in ids }
+            ids.chunked(400).forEach { part ->
                 val placeholders = part.joinToString(",") { "?" }
                 database.delete("message", "chat_id=? AND id IN ($placeholders)",
-                    arrayOf(chatId.toString(), *part.map { it.id.toString() }.toTypedArray()))
+                    arrayOf(chatId.toString(), *part.map { it.toString() }.toTypedArray()))
             }
-            rows
+            rows to ids.size
         }
-        cleanDeletedAttachments(deleted)
-        return deleted.size
+        cleanDeletedAttachments(deleted.first)
+        return deleted.second
     }
 
+    private fun attachmentRows(chatId: Long) = queryMessages(
+        "SELECT id,chat_id,role,'',created_at,NULL,NULL,0,NULL,attachments,0 FROM message " +
+            "WHERE chat_id=? AND attachments IS NOT NULL", chatId)
+
     private fun cleanDeletedAttachments(rows: List<MessageRow>) {
-        val paths = rows.flatMap { row ->
-            val entries = runCatching { org.json.JSONArray(row.attachments ?: "[]") }.getOrElse { org.json.JSONArray() }
-            (0 until entries.length()).mapNotNull { entries.optJSONObject(it)?.optString("path") }
-        }.filter { it.isNotBlank() }.distinct()
-        paths.forEach { path ->
-            // 查询失败时保留文件；决不能把异常等同于零引用。
-            runCatching {
-                val file = java.io.File(path).canonicalFile
-                if (file.parentFile == attachmentRoot && attachmentRefCount(path, null) == 0) file.delete()
-            }.onFailure { android.util.Log.w("Attachments", "cleanup deferred", it) }
+        if (rows.isEmpty()) return
+        runCatching {
+            val paths = rows.flatMap { attachmentFiles(it.attachments!!) }.toSet()
+            cleanupAttachments(only = paths)
+        }.onFailure { android.util.Log.w("Attachments", "cleanup deferred") }
+    }
+
+    private fun attachmentFiles(json: String): List<java.io.File> {
+        val entries = org.json.JSONArray(json)
+        return (0 until entries.length()).mapNotNull { i ->
+            entries.getJSONObject(i).optString("path").takeIf { it.isNotBlank() }?.let { java.io.File(it).canonicalFile }
         }
+    }
+
+    // 解析失败时终止整次清理。手动清理也只处理超过一天的孤立文件，避开正在添加的附件。
+    fun cleanupAttachments(
+        preview: Boolean = false, only: Set<java.io.File>? = null,
+        before: Long = System.currentTimeMillis() - 86_400_000L
+    ): Pair<Int, Long> = transaction { database ->
+        val live = HashSet<java.io.File>()
+        database.rawQuery("SELECT attachments FROM message WHERE attachments IS NOT NULL", null).use { cursor ->
+            while (cursor.moveToNext()) live.addAll(attachmentFiles(cursor.getString(0)))
+        }
+        var count = 0
+        var bytes = 0L
+        for (file in only ?: attachmentRoot.listFiles()?.toSet().orEmpty()) {
+            if (file.parentFile != attachmentRoot || file.canonicalFile != file ||
+                !file.isFile || file in live || (only == null && file.lastModified() >= before)) continue
+            val size = file.length()
+            if (preview || file.delete()) { count++; bytes += size }
+        }
+        count to bytes
+    }
+
+    /** 仅查询祖先 ID，消息正文按窗口分批读入。旧版线性对话没有 parent_id。 */
+    fun historyIdsTo(chatId: Long, messageId: Long?): List<Long> {
+        if (messageId == null) return emptyList()
+        val args = arrayOf(chatId.toString(), messageId.toString())
+        val linear = readableDatabase.rawQuery(
+            "SELECT 1 FROM message WHERE chat_id=? AND parent_id IS NOT NULL LIMIT 1", arrayOf(args[0])
+        ).use { !it.moveToFirst() }
+        val query = if (linear) "SELECT id FROM message WHERE chat_id=? AND id<=? AND deleted=0 ORDER BY id"
+        else """WITH RECURSIVE path(id,parent_id) AS (
+            SELECT id,parent_id FROM message WHERE chat_id=?1 AND id=?2 AND deleted=0
+            UNION SELECT m.id,m.parent_id FROM message m JOIN path p ON m.id=p.parent_id
+            WHERE m.chat_id=?1 AND m.deleted=0
+        ) SELECT id FROM path ORDER BY id"""
+        return readableDatabase.rawQuery(query, args).use { c ->
+            buildList { while (c.moveToNext()) add(c.getLong(0)) }
+        }
+    }
+
+    fun messagesByIds(chatId: Long, ids: List<Long>) = ids.chunked(400).flatMap { part ->
+        val placeholders = part.joinToString(",") { "?" }
+        queryMessages("SELECT $messageFields FROM message WHERE chat_id=? AND deleted=0 AND id IN ($placeholders) ORDER BY id",
+            chatId, *part.toTypedArray())
     }
 
     fun historyTo(chatId: Long, messageId: Long?): List<MessageRow> =
-        MessageGraph.ancestors(messages(chatId, Int.MAX_VALUE), messageId)
+        messagesByIds(chatId, historyIdsTo(chatId, messageId))
 
     fun chatRevision(chatId: Long): Long? = readableDatabase.rawQuery(
         "SELECT revision FROM chat WHERE id=?", arrayOf(chatId.toString())
@@ -971,7 +1054,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             put("kind", kind)
             put("message_id", messageId)
             put("model", model)
-            put("detail", detail)
+            put("detail", detail?.takeIf { kind == "delete" && it.matches(Regex("only|tree=[0-9]+")) })
             put("created_at", System.currentTimeMillis())
         }
         runCatching { writableDatabase.insert("debug_log", null, cv) }
@@ -1044,6 +1127,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
                     put("edited", if (m.edited) 1 else 0)
                     put("citations", m.citations)
                     put("attachments", m.attachments)
+                    put("detached", if (m.detached) 1 else 0)
                 }
                 idMap[m.id] = db.insertOrThrow("message", null, mcv)
             }
@@ -1054,26 +1138,9 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         }
     }
 
-    fun messages(chatId: Long, limit: Int = 200): List<MessageRow> {
-        val out = ArrayList<MessageRow>()
-        readableDatabase.rawQuery(
-            "SELECT * FROM (" +
-                "SELECT id,chat_id,role,content,created_at,parent_id,model,edited,citations,attachments FROM message " +
-                "WHERE chat_id=? AND deleted=0 ORDER BY id DESC LIMIT ?" +
-                ") ORDER BY id ASC",
-            arrayOf(chatId.toString(), limit.toString())
-        ).use { c ->
-            while (c.moveToNext()) {
-                out.add(
-                    MessageRow(
-                        c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getLong(4),
-                        if (c.isNull(5)) null else c.getLong(5), c.getString(6), c.getInt(7) == 1, c.getString(8), c.getString(9)
-                    )
-                )
-            }
-        }
-        return out
-    }
+    fun messages(chatId: Long, limit: Int = 200, before: Long = Long.MAX_VALUE): List<MessageRow> =
+        queryMessages("SELECT $messageFields FROM message WHERE chat_id=? AND deleted=0 AND id<? ORDER BY id DESC LIMIT ?",
+            chatId, before, limit.coerceAtLeast(0)).asReversed()
 
     fun addCharacter(card: CharacterCard, voiceId: String? = null): Long {
         val cv = ContentValues().apply {
@@ -1179,24 +1246,6 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     }
 
     /** 某附件路径是否仍被其它未删除消息引用（分支共享文件时避免误删）。 */
-    fun attachmentRefCount(path: String, excludeMessageId: Long?): Int {
-        // 先用 LIKE 粗筛，再解析 JSON 精确比对（避免路径子串误判）
-        var count = 0
-        readableDatabase.rawQuery(
-            "SELECT attachments FROM message WHERE deleted=0 AND attachments IS NOT NULL AND id<>?",
-            arrayOf((excludeMessageId ?: -1).toString())
-        ).use { c ->
-            while (c.moveToNext()) {
-                val json = c.getString(0) ?: continue
-                val arr = runCatching { org.json.JSONArray(json) }.getOrNull() ?: continue
-                for (i in 0 until arr.length()) {
-                    if (arr.optJSONObject(i)?.optString("path") == path) { count++; break }
-                }
-            }
-        }
-        return count
-    }
-
     fun listDocs(kbId: Long): List<DocItem> {
         val out = ArrayList<DocItem>()
         readableDatabase.rawQuery(
@@ -1264,7 +1313,12 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         return out
     }
 
-    fun cloudModelById(id: Long): CloudModel? = listCloudModels().firstOrNull { it.id == id }
+    fun cloudModelById(id: Long): CloudModel? = readableDatabase.rawQuery(
+        "SELECT id,type,name,base_url,api_key,model,notes FROM cloud_model WHERE id=?", arrayOf(id.toString())
+    ).use { c ->
+        if (!c.moveToFirst()) null else CloudModel(c.getLong(0), c.getString(1), c.getString(2),
+            c.getString(3), credentials.decrypt(c.getString(4)), c.getString(5), c.getString(6))
+    }
 
     fun addCloudModel(type: String, name: String, baseUrl: String, apiKey: String, model: String, notes: String?): Long {
         val cv = ContentValues().apply {

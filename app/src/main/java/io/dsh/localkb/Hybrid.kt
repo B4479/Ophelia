@@ -13,6 +13,8 @@ object Hybrid {
     @Volatile
     private var cache: MutableMap<Long, CacheEntry> = java.util.concurrent.ConcurrentHashMap()
 
+    fun clear() = cache.clear()
+
     fun invalidate(kbId: Long) {
         cache.remove(kbId)
     }

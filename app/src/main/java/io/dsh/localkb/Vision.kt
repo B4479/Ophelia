@@ -1,7 +1,6 @@
 package io.dsh.localkb
 
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -13,7 +12,7 @@ object Vision {
 
     data class Config(val baseUrl: String, val apiKey: String, val model: String)
 
-    private val client = OkHttpClient.Builder()
+    private val client = AppNetwork.client()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build()

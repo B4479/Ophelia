@@ -17,12 +17,17 @@ object ChatSummarizer {
         cfg: Llm.Config?, localFile: File?, minimum: Int): String? {
         val revision = db.chatRevision(chat.id) ?: return null
         val end = db.messages(chat.id, 1).lastOrNull()?.id ?: return null
-        val all = db.historyTo(chat.id, end).filter { it.role == "user" || it.role == "assistant" }
-        val latest = db.latestSummary(chat.id)?.takeIf { summary -> all.any { it.id == summary.coveredTo } }
-        val chunk = all.filter { it.id > (latest?.coveredTo ?: 0L) }.dropLast(KEEP_RECENT)
+        val ids = db.historyIdsTo(chat.id, end)
+        val latest = db.latestSummary(chat.id, ids.toHashSet())
+        val next = ids.dropLast(KEEP_RECENT).asSequence().filter { it > (latest?.coveredTo ?: 0L) }.take(16).toList()
+        if (next.size < minimum) return null
+        val chunk = db.messagesByIds(chat.id, next).filter { it.role == "user" || it.role == "assistant" }
         if (chunk.size < minimum) return null
         val previous = latest?.text?.let { "【已有摘要】\n$it\n\n" }.orEmpty()
-        val input = previous + chunk.joinToString("\n") { it.role + "：" + ContextBuilder.message(it) }
+        val perMessage = if (provider == "local") (2200 / chunk.size) else 1200
+        val input = PromptPolicy.trim(previous, 600) + chunk.joinToString("\n") {
+            it.role + "：" + PromptPolicy.trim(ContextBuilder.message(it), perMessage)
+        }
         val system = if (chat.mode == "work") "把工作对话压缩为结论、依据（保留引用）与待办。不要编造。"
             else "把对话整理为300字以内前情摘要，保留人物关系与关键事件。不要编造。"
         val summary = if (provider == "local") {

@@ -37,7 +37,6 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
@@ -57,6 +56,7 @@ fun SettingsScreen(db: Db, tts: TtsPlayer, onBack: () -> Unit, initialPage: Stri
         "model" -> ModelCenterScreen(db) { page = "root" }
         "characters" -> CharacterScreen(db, tts) { page = "root" }
         "profile" -> ProfileScreen(db) { page = "root" }
+        "backup" -> BackupScreen(db) { page = "root" }
         "logs" -> DebugLogScreen(db) { page = "root" }
         "theme" -> ThemeScreen(db) { page = "root" }
         "genparams" -> GlobalGenParamsScreen(db) { page = "root" }
@@ -79,9 +79,11 @@ private fun themeSubtitle(): String {
 private fun SettingsHome(db: Db, tts: TtsPlayer, onBack: () -> Unit, onOpen: (String) -> Unit) {
     val context = LocalContext.current
     val voiceCount = remember { TtsVoices.list(context).size }
-    val modelText = remember {
-        val m = db.getSetting("llm_model").orEmpty()
-        if (m.isBlank()) "未配置" else m
+    var offline by remember { mutableStateOf(AppNetwork.offline(db)) }
+    val modelText = remember(offline) {
+        val sel = ModelPrefs.chatSel(db)
+        ModelPrefs.localModel(sel)?.let { "本地 · " + it.name }
+            ?: ModelPrefs.cloudModel(db, sel)?.let { "云端 · " + it.name } ?: "未配置"
     }
     val charCount = remember { runCatching { db.listCharacters().size }.getOrDefault(0) }
     val loreCount = remember { runCatching { db.listLorebooks().size }.getOrDefault(0) }
@@ -100,7 +102,17 @@ private fun SettingsHome(db: Db, tts: TtsPlayer, onBack: () -> Unit, onOpen: (St
             )
         }
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().padding(horizontal = 16.dp)) {
+        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("本地离线模式", color = AppColors.text, fontWeight = FontWeight.SemiBold)
+                    Text(if (offline) "仅使用已安装的本地模型，关闭后恢复原选择" else "开启后阻止云端聊天、识图、摘要和下载",
+                        color = AppColors.muted, fontSize = 12.sp)
+                }
+                Switch(checked = offline, onCheckedChange = { AppNetwork.setOffline(db, it); offline = it })
+            }
+            Spacer(Modifier.height(10.dp))
+            ModuleRow(Icons.Filled.Settings, "备份与清理", "加密导出、恢复数据和清理残留附件") { onOpen("backup") }
             Spacer(Modifier.height(10.dp))
             ModuleRow(
                 icon = Icons.Filled.AccountCircle,

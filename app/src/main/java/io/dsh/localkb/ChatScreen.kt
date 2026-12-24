@@ -133,6 +133,13 @@ fun ChatScreen(
     var visionBusy by remember { mutableStateOf(false) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var notice by remember { mutableStateOf<String?>(null) }
+    fun releasePending(path: String?) {
+        if (path == null) return
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.cleanupAttachments(only = setOf(java.io.File(path).canonicalFile)) }
+        }
+    }
+
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             scope.launch {
@@ -140,13 +147,15 @@ fun ChatScreen(
                     runCatching {
                         val dir = java.io.File(context.filesDir, "attachments").apply { mkdirs() }
                         val f = java.io.File(dir, "img_${System.currentTimeMillis()}.jpg")
-                        context.contentResolver.openInputStream(uri)?.use { input ->
+                        requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
                             f.outputStream().use { out -> input.copyTo(out) }
                         }
                         f.absolutePath
                     }.getOrNull()
                 }
                 if (path != null) {
+                    releasePending(pendingImage)
+                    releasePending(pendingDocPath)
                     pendingImage = path
                     pendingImageDesc = null
                     pendingDocPath = null
@@ -167,7 +176,7 @@ fun ChatScreen(
                         val dir = java.io.File(context.filesDir, "attachments").apply { mkdirs() }
                         val safe = name.replace(Regex("[^\\w\u4e00-\\u9fff.\\-]"), "_").take(60)
                         val dest = java.io.File(dir, "doc_${System.currentTimeMillis()}_$safe")
-                        context.contentResolver.openInputStream(uri)?.use { input ->
+                        requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
                             dest.outputStream().use { out -> input.copyTo(out) }
                         }
                         val kind = Extract.kindOf(name)
@@ -178,6 +187,8 @@ fun ChatScreen(
                 }
                 if (picked != null) {
                     val (path, name, full) = picked
+                    releasePending(pendingImage)
+                    releasePending(pendingDocPath)
                     pendingImage = null
                     pendingDocPath = path
                     pendingDocName = name
@@ -213,6 +224,8 @@ fun ChatScreen(
     var chatsChat by remember { mutableStateOf(listOf<ChatRow>()) }
     var chatsWork by remember { mutableStateOf(listOf<ChatRow>()) }
     var current by remember { mutableStateOf<ChatRow?>(null) }
+    var hasOlder by remember { mutableStateOf(false) }
+    var fetchingOlder by remember { mutableStateOf(false) }
     var messages by remember { mutableStateOf(listOf<MessageRow>()) }
     var input by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
@@ -300,13 +313,32 @@ fun ChatScreen(
         }
     }
 
+    suspend fun loadLatest(id: Long) {
+        val page = withContext(Dispatchers.IO) { db.messages(id, 101) }
+        if (current?.id != id) return
+        hasOlder = page.size > 100
+        messages = page.takeLast(100)
+    }
+
     suspend fun openChat(row: ChatRow) {
         if (sending) { notice = "请先停止生成，再切换会话"; return }
         val prev = current
         if (prev != null && prev.id != row.id) discardIfEmpty(prev, row.id)
+        if (prev?.id != row.id) {
+            messages = emptyList()
+            hasOlder = false
+            if (prev != null) {
+                releasePending(pendingImage)
+                releasePending(pendingDocPath)
+                pendingImage = null
+                pendingDocPath = null
+                pendingDocName = null
+                pendingDocText = null
+            }
+        }
         current = row
         withContext(Dispatchers.IO) { db.setSetting("last_chat_id", row.id.toString()) }
-        messages = withContext(Dispatchers.IO) { db.messages(row.id) }
+        loadLatest(row.id)
         genParams = withContext(Dispatchers.IO) { GenParamsStore.effective(db, row.id, row.mode) }
         val bound = withContext(Dispatchers.IO) {
             runCatching { db.chatLoreIds(row.id) }.getOrDefault(emptyList())
@@ -358,7 +390,7 @@ fun ChatScreen(
     }
 
     suspend fun reloadMessages() {
-        current?.let { messages = withContext(Dispatchers.IO) { db.messages(it.id) } }
+        current?.let { loadLatest(it.id) }
     }
 
     LaunchedEffect(Unit) {
@@ -406,8 +438,8 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
+    LaunchedEffect(messages.lastOrNull()?.id) {
+        if (messages.isNotEmpty()) listState.scrollToItem(messages.lastIndex + if (hasOlder) 1 else 0)
     }
 
     fun createChatSession(characterId: Long?, customTitle: String = "") {
@@ -474,33 +506,30 @@ fun ChatScreen(
     }
 
     /**
-     * 生成一条回答。providerOverride 非空时临时使用该来源（不落设置）。
+     * 生成一条回答。choice 非空时临时使用所选模型（不落设置）。
      * 返回 (文本, 模型标识)
      */
     suspend fun generateStreaming(
         chat: ChatRow, userText: String, parentId: Long?,
-        providerOverride: String?, onDelta: (String) -> Unit,
+        choice: ModelPrefs.Choice?, attachment: String, onDelta: (String) -> Unit,
     ): Pair<String, String> {
         suspend fun checkRunning() {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             if (localCancel.get()) throw kotlinx.coroutines.CancellationException("已停止生成")
         }
         checkRunning()
-        val selected = ModelPrefs.chatSel(db)
-        val provider = providerOverride ?: if (ModelPrefs.isCloud(selected)) "cloud" else "local"
-        val cloudRow = if (provider == "cloud") ModelPrefs.cloudModel(db, selected)
-            ?: if (providerOverride == "cloud") db.listCloudModels().firstOrNull { it.type == Catalog.TYPE_CHAT } else null
-            else null
+        val selected = choice?.selection ?: ModelPrefs.chatSel(db)
+        val cloudRow = ModelPrefs.resolveChat(db, selected, choice)
+        val provider = if (cloudRow == null) "local" else "cloud"
         val cfg = cloudRow?.let { Llm.Config(it.baseUrl, it.apiKey, it.model) }
-        if (provider == "cloud" && cfg == null) error("未选择有效的云端聊天模型")
-        val localModel = ModelPrefs.localModel(selected)
-            ?: ModelPrefs.localModel(ModelPrefs.DEFAULT_CHAT) ?: error("本地模型配置无效")
-        val localFile = Catalog.file(context, localModel)
         val gp = GenParamsStore.effective(db, chat.id, chat.mode)
         val budget = PromptPolicy.forMode(chat.mode, provider)
-        val ancestors = withContext(Dispatchers.IO) { db.historyTo(chat.id, parentId) }
-        val historyRows = ancestors.filter { it.id != parentId && it.role in listOf("user", "assistant") }
-        val validIds = ancestors.map { it.id }.toSet()
+        val (validIds, historyRows) = withContext(Dispatchers.IO) {
+            val ids = db.historyIdsTo(chat.id, parentId)
+            check(ids.lastOrNull() == parentId) { "问题已删除，请重新输入" }
+            val limit = if (chat.mode == MODE_CHAT) 200 else 32
+            ids.toHashSet() to db.messagesByIds(chat.id, ids.dropLast(1).takeLast(limit))
+        }
         val history = PromptPolicy.fitHistory(historyRows.map { it.role to ContextBuilder.message(it) }, budget.history)
         val card = withContext(Dispatchers.IO) {
             chat.characterId?.let { cid -> db.listCharacters().firstOrNull { it.id == cid } }
@@ -513,8 +542,7 @@ fun ChatScreen(
             lorebookBlock(context, db, chat.id, db.chatLoreIds(chat.id), userText, historyRows,
                 useSticky = parentId == db.messages(chat.id, 1).lastOrNull()?.id)
         } else null
-        val summary = withContext(Dispatchers.IO) { db.latestSummary(chat.id) }
-            ?.takeIf { it.coveredTo in validIds }?.text
+        val summary = withContext(Dispatchers.IO) { db.latestSummary(chat.id, validIds)?.text }
         val memory = if (budget.memory > 0) withContext(Dispatchers.IO) {
             LongMemory.format(LongMemory.recall(context, db, chat.id, userText, validIds), budget.memory)
         } else ""
@@ -526,7 +554,8 @@ fun ChatScreen(
             memory.takeIf { it.isNotBlank() }
         ).filter { it.isNotBlank() }.joinToString("\n\n"))
         checkRunning()
-        var question = userText
+        var included = emptyList<Hit>()
+        var clipped = false
         var system = persona
         lastCitations = null
         val kbIds = if (chat.mode == MODE_WORK) kbIdsOf(chat) else emptyList()
@@ -538,11 +567,38 @@ fun ChatScreen(
                 kbIds.associateWith { id -> all.firstOrNull { it.id == id }?.topK ?: 5 }
             }
             val hits = withContext(Dispatchers.IO) { Hybrid.searchMulti(db, kbIds, userText, emb, tops, 8) }
-            val included = ContextBuilder.hits(hits, if (provider == "local") 220 else 420,
+            included = ContextBuilder.hits(hits, if (provider == "local") 220 else 420,
                 budget.kb.coerceAtLeast(1), if (provider == "local") 2 else 8)
             lastTopK = tops.values.maxOrNull() ?: 5
-            lastHitCount = included.size
-            lastTopScore = included.maxOfOrNull { it.dense } ?: 0f
+            system = "只能依据本轮给定资料回答，资料不足就明确说明。引用使用 [1][2]。\n\n" + system
+        }
+        checkRunning()
+        val result = if (provider == "local") {
+            val localModel = requireNotNull(ModelPrefs.localModel(selected))
+            val reply = withContext(Dispatchers.IO) {
+                LocalLlm.chat(context, system, history, userText, maxTokens = gp.maxTokens,
+                    temperature = gp.temperature.toFloat(), modelFile = Catalog.file(context, localModel), params = gp,
+                    passages = included, attachment = attachment,
+                    onPacked = { included = it.included; clipped = it.attachmentClipped },
+                    cancelled = { localCancel.get() }) { piece ->
+                    if (localCancel.get()) false else { onDelta(piece); true }
+                }.getOrThrow()
+            }
+            reply to selected
+        } else {
+            val c = StreamCanceller()
+            canceller = c
+            if (localCancel.get()) c.cancel()
+            val question = ContextBuilder.question(userText + attachment, included)
+            val reply = withContext(Dispatchers.IO) {
+                Llm.chatStream(cfg!!, system, history, question, onDelta, c, params = gp).getOrThrow()
+            }
+            reply to ("cloud:" + cfg!!.model)
+        }
+        if (clipped) notice = "本地上下文有限，本次仅使用了附件开头的部分内容"
+        lastHitCount = included.size
+        lastTopScore = included.maxOfOrNull { it.dense } ?: 0f
+        if (included.isNotEmpty()) {
             lastCitations = org.json.JSONArray().apply {
                 included.forEachIndexed { i, h ->
                     put(org.json.JSONObject().put("n", i + 1).put("docId", h.docId)
@@ -550,33 +606,10 @@ fun ChatScreen(
                             when (db.docById(h.docId)?.kind) { "pdf", "pptx" -> "页"; "epub" -> "章"; else -> "节" }))
                 }
             }.toString()
-            system += "\n\n你是严谨的知识库助手。事实结论只能依据本轮给定资料；历史仅用于理解追问。资料不足就明确说明，引用使用 [1][2]。"
-            question = "资料片段：\n" + included.mapIndexed { i, h ->
-                "[" + (i + 1) + "]《" + h.docName + "》第" + h.page + "节\n" + h.text
-            }.joinToString("\n\n") + "\n\n问题：$userText"
         }
-        checkRunning()
-        return if (provider == "local") {
-            val reply = withContext(Dispatchers.IO) {
-                LocalLlm.chat(context, system, history, question, maxTokens = gp.maxTokens,
-                    temperature = gp.temperature.toFloat(), modelFile = localFile, params = gp,
-                    cancelled = { localCancel.get() }) { piece ->
-                    if (localCancel.get()) false else { onDelta(piece); true }
-                }.getOrThrow()
-            }
-            reply to ("local:" + localModel.id)
-        } else {
-            val c = StreamCanceller()
-            canceller = c
-            if (localCancel.get()) c.cancel()
-            val reply = withContext(Dispatchers.IO) {
-                Llm.chatStream(cfg!!, system, history, question, onDelta, c, params = gp).getOrThrow()
-            }
-            reply to ("cloud:" + cfg!!.model)
-        }
+        return result
     }
 
-    /** 带节流的流式回调：把片段拼起来，最多 60ms 刷一次 UI。 */
     fun deltaSink(): (String) -> Unit {
         val buf = StringBuilder()
         var last = 0L
@@ -622,10 +655,10 @@ fun ChatScreen(
         streamingModel = null
         scope.launch {
             try {
-                val parent = messages.lastOrNull { it.chatId == row.id }?.id
+                val parent = withContext(Dispatchers.IO) { db.messages(row.id, 1).lastOrNull()?.id }
                 // 图片：先走视觉模型拿描述，再作为本条消息上下文
                 var attachmentsJson: String? = null
-                var enriched = text
+                var attachment = ""
                 if (docPath != null) {
                     attachmentsJson = org.json.JSONArray().put(
                         org.json.JSONObject()
@@ -635,11 +668,10 @@ fun ChatScreen(
                             .put("chars", docText?.length ?: 0)
                             .put("text", docText ?: "")
                     ).toString()
-                    enriched = buildString {
-                        append(text)
+                    attachment = buildString {
                         append("\n\n[附件：").append(docName ?: "文件").append("]\n")
                         append(docText ?: "")
-                    }.trim()
+                    }
                 }
                 if (img != null) {
                     visionBusy = true
@@ -671,10 +703,9 @@ fun ChatScreen(
                             .put("path", img)
                             .put("desc", desc ?: "")
                     ).toString()
-                    enriched = buildString {
-                        append(text)
+                    attachment = buildString {
                         if (desc != null) append("\n\n[图片内容]\n").append(desc)
-                    }.trim()
+                    }
                 }
                 val display = when {
                     text.isNotEmpty() -> text
@@ -689,7 +720,7 @@ fun ChatScreen(
                     userMsgId, row.id, "user", display, System.currentTimeMillis(), parent,
                     attachments = attachmentsJson
                 )
-                val (rawReply, modelLabel) = generateStreaming(row, enriched, userMsgId, null, deltaSink())
+                val (rawReply, modelLabel) = generateStreaming(row, display, userMsgId, null, attachment, deltaSink())
                 val reply = if (rawReply.isBlank()) "（已停止生成）" else rawReply
                 streamingModel = modelLabel
                 val id = withContext(Dispatchers.IO) {
@@ -704,9 +735,9 @@ fun ChatScreen(
                     citations = lastCitations
                 )
                 withContext(Dispatchers.IO) {
-                    db.log("send", id, modelLabel, text.take(40))
+                    db.log("send", id, modelLabel)
                     db.touchChat(row.id)
-                    if (messages.count { it.role == "user" } == 1) db.touchChat(row.id, text.take(14))
+                    if (!hasOlder && messages.count { it.role == "user" } == 1) db.touchChat(row.id, text.take(14))
                     // 长记忆：把这轮问答写成可检索片段
                     runCatching {
                         val memUser = text
@@ -718,13 +749,16 @@ fun ChatScreen(
                         val prov = if (ModelPrefs.isCloud(chatSel)) "cloud" else "local"
                         val cfg = ModelPrefs.cloudModel(db, chatSel)?.let {
                             Llm.Config(it.baseUrl, it.apiKey, it.model)
-                        } ?: Llm.loadConfig(db)
+                        }
                         val localFile = ModelPrefs.localModel(chatSel)?.let { Catalog.file(context, it) }
                         ChatSummarizer.maybeSummarize(context, db, row, prov, cfg, localFile)
                     }
                 }
+                if (messages.size > 150) reloadMessages()
                 reloadLists()
             } catch (t: Throwable) {
+                releasePending(img)
+                releasePending(docPath)
                 notice = if (localCancel.get()) "已停止生成" else "（出错：${t.message}）"
             } finally {
                 visionBusy = false
@@ -736,24 +770,24 @@ fun ChatScreen(
         }
     }
 
-    fun regenerate(aiMsg: MessageRow, providerOverride: String?, kind: String) {
+    fun regenerate(aiMsg: MessageRow, choice: ModelPrefs.Choice?, kind: String) {
         if (sending) return
         localCancel.set(false)
         lastCitations = null
         val row = current ?: return
-        val parent = messages.firstOrNull { it.id == aiMsg.parentId }
-            ?: messages.lastOrNull { it.role == "user" && it.id < aiMsg.id } ?: return
-        val parentId = parent.id
-        val userText = ContextBuilder.message(parent)
         sending = true
         streamingText = ""
         scope.launch {
             try {
-                val (rawReply2, modelLabel) = generateStreaming(row, userText, parentId, providerOverride, deltaSink())
+                val parent = withContext(Dispatchers.IO) { db.questionForReply(row.id, aiMsg.id) }
+                    ?: error("原问题已删除，请在输入框重新提问")
+                val parentId = parent.id
+                val attachment = ContextBuilder.message(parent).removePrefix(parent.content)
+                val (rawReply2, modelLabel) = generateStreaming(row, parent.content, parentId, choice, attachment, deltaSink())
                 val reply = if (rawReply2.isBlank()) "（已停止生成）" else rawReply2
                 val newId = withContext(Dispatchers.IO) {
                     val id = db.addMessage(row.id, "assistant", reply, parentId, modelLabel, lastCitations)
-                    db.log(kind, id, modelLabel, userText.take(40))
+                    db.log(kind, id, modelLabel)
                     id
                 }
                 hintFor(lastTopK, lastHitCount, lastTopScore, row.mode)?.let { h ->
@@ -787,7 +821,7 @@ fun ChatScreen(
         val row = current ?: return
         scope.launch {
             val newId = withContext(Dispatchers.IO) { db.branchChat(row, m.id) }
-            withContext(Dispatchers.IO) { db.log("branch", m.id, null, "from chat ${row.id}") }
+            withContext(Dispatchers.IO) { db.log("branch", m.id, null) }
             val newRow = withContext(Dispatchers.IO) { db.chatById(newId) }
             reloadLists()
             if (newRow != null) openChat(newRow)
@@ -978,7 +1012,7 @@ fun ChatScreen(
                                     color = ChMuted, fontSize = 11.sp
                                 )
                                 Spacer(Modifier.weight(1f))
-                                IconButton(onClick = { pendingImage = null }) {
+                                IconButton(onClick = { releasePending(pendingImage); pendingImage = null }) {
                                     Icon(Icons.Filled.Close, "移除", tint = ChMuted, modifier = Modifier.size(18.dp))
                                 }
                             }
@@ -1001,6 +1035,7 @@ fun ChatScreen(
                                     )
                                 }
                                 IconButton(onClick = {
+                                    releasePending(pendingDocPath)
                                     pendingDocPath = null
                                     pendingDocName = null
                                     pendingDocText = null
@@ -1108,7 +1143,22 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(vertical = 12.dp)
                 ) {
-                    items(messages) { m ->
+                    if (hasOlder) item(key = "earlier") {
+                        TextButton(enabled = !fetchingOlder && !sending, onClick = {
+                            val anchor = messages.firstOrNull() ?: return@TextButton
+                            fetchingOlder = true
+                            scope.launch {
+                                try {
+                                    val page = withContext(Dispatchers.IO) { db.messages(anchor.chatId, 101, anchor.id) }
+                                    if (messages.firstOrNull()?.id == anchor.id && !sending) {
+                                        hasOlder = page.size > 100
+                                        messages = page.takeLast(100) + messages
+                                    }
+                                } finally { fetchingOlder = false }
+                            }
+                        }) { Text(if (fetchingOlder) "加载中…" else "加载更早的消息") }
+                    }
+                    items(messages, key = { it.id }) { m ->
                         val mine = m.role == "user"
                         val open = expanded[m.id] == true
                         Row(
@@ -1206,11 +1256,15 @@ fun ChatScreen(
                                                 }
                                             }
                                             ActionIcon(Icons.Filled.ContentCopy, "复制") { copyMessage(m) }
+                                            if (m.detached || m.parentId == null) {
+                                                TextButton(onClick = { notice = "请在下方输入框重新提问" }) { Text("重新提问") }
+                                            } else {
                                             ActionIcon(Icons.Filled.Refresh, "重新生成") {
                                                 if (!sending) regenerate(m, null, "regenerate")
                                             }
                                             ActionIcon(Icons.Filled.SwapHoriz, "切换模型") {
                                                 if (!sending) modelPickerFor = m
+                                            }
                                             }
                                             ActionIcon(Icons.Filled.Delete, "删除") { deleteTarget = m }
                                             ActionIcon(Icons.Filled.CallSplit, "分支") {
@@ -1331,7 +1385,7 @@ fun ChatScreen(
                                     runCatching {
                                         val cfg = ModelPrefs.cloudModel(db, chatSel)?.let {
                                             Llm.Config(it.baseUrl, it.apiKey, it.model)
-                                        } ?: Llm.loadConfig(db)
+                                        }
                                         val localFile = ModelPrefs.localModel(chatSel)?.let { Catalog.file(context, it) }
                                         ChatSummarizer.summarizeNow(context, db, cr, provider, cfg, localFile)
                                     }
@@ -2149,30 +2203,35 @@ fun ChatScreen(
 
     // 切换模型
     modelPickerFor?.let { m ->
-        val cloudModel = db.getSetting("llm_model") ?: "deepseek-chat"
+        val offline = remember { AppNetwork.offline(db) }
+        val local = remember { Catalog.byType(Catalog.TYPE_CHAT).filter { Catalog.isInstalled(context, it) } }
+        val cloud = remember { if (offline) emptyList() else db.listCloudModels(Catalog.TYPE_CHAT) }
         AlertDialog(
             onDismissRequest = { modelPickerFor = null },
             title = { Text("用哪个模型重答") },
             text = {
-                Column {
-                    Text("仅本次生效，不改会话默认模型", color = ChMuted, fontSize = 12.sp)
-                    Spacer(Modifier.height(10.dp))
-                    ListItem(
-                        headlineContent = { Text("本地 Qwen2.5-1.5B") },
-                        supportingContent = { Text("端侧推理，离线可用", color = ChMuted, fontSize = 11.sp) },
-                        modifier = Modifier.clickable {
-                            modelPickerFor = null
-                            regenerate(m, "local", "switch_model")
-                        }
-                    )
-                    ListItem(
-                        headlineContent = { Text("云端：$cloudModel") },
-                        supportingContent = { Text("按模型选择页的配置调用", color = ChMuted, fontSize = 11.sp) },
-                        modifier = Modifier.clickable {
-                            modelPickerFor = null
-                            regenerate(m, "cloud", "switch_model")
-                        }
-                    )
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    Text(if (offline) "本地离线模式已开启" else "仅本次生效。选择云端会发送原问题及相关上下文。",
+                        color = ChMuted, fontSize = 12.sp)
+                    if (local.isEmpty() && cloud.isEmpty()) Text("没有可用模型，请先在设置中配置")
+                    local.forEach { model ->
+                        ListItem(headlineContent = { Text("本地 · " + model.name) },
+                            modifier = Modifier.clickable {
+                                modelPickerFor = null
+                                regenerate(m, ModelPrefs.Choice("local:" + model.id, "", model.id), "switch_model")
+                            })
+                    }
+                    cloud.forEach { model ->
+                        val address = android.net.Uri.parse(model.baseUrl)
+                        val host = address.host
+                        ListItem(headlineContent = { Text(model.name + " · " + model.model) },
+                            supportingContent = { Text((host ?: "无效地址") +
+                                (if (address.port > 0) ":" + address.port else "") + " · #" + model.id) },
+                            modifier = Modifier.clickable(enabled = host != null) {
+                                modelPickerFor = null
+                                regenerate(m, ModelPrefs.Choice("cloud:" + model.id, model.baseUrl, model.model), "switch_model")
+                            })
+                    }
                 }
             },
             confirmButton = {},

@@ -16,6 +16,12 @@
 - **世界书**：常驻 / 关键词 / 向量三种触发，支持 SillyTavern World Info JSON 导入
 - **外观**：三套配色 × 明暗、跟随系统、每会话聊天背景、角色卡
 
+## v0.3.4 升级与数据管理
+
+从 [GitHub Releases](https://github.com/B4479/Ophelia/releases/tag/v0.3.4) 下载 APK。官方 v0.3.3 可直接覆盖安装。更早的签名不兼容，卸载会删除应用私有数据。
+
+在设置中开启「本地离线模式」可阻止应用的云端请求与模型下载。「备份与清理」提供加密导出、恢复预览与残留附件清理。确认恢复会替换本机数据、清除 API 密钥并开启离线模式。备份范围及限制见[版本说明](release/NOTES-v0.3.4.md)。
+
 ## 构建
 
 需要 JDK 17、Python 3.11+、Android SDK 35、Build Tools 35.0.0、NDK 26.3.11579264、CMake 3.22.1。Gradle 8.7 由 Wrapper 获取并校验。
@@ -41,7 +47,7 @@ Windows 使用 `gradlew.bat`。原生依赖固定在 `native-dependency.properti
 
 - 仅 Android 10+ / arm64-v8a
 - 本地模型性能取决于手机内存、CPU 和所用模型，本版未重新测量性能
-- v0.3.3 有 26 项自动回归测试；本版本尚未进行真机端到端验收
+- 本版本尚未完成实体设备端到端验收，已执行的检查见版本说明
 - 仓库包含内置 BGE 向量模型和 TTS 词表；对话/视觉模型、音色包、用户角色素材与 API Key 另行配置
 
 ## 兼容格式
