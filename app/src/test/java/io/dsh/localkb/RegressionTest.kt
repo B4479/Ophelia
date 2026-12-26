@@ -100,7 +100,9 @@ class RegressionTest {
         val chunks = listOf(Triple(1, "hello", floatArrayOf(1f)))
         assertTrue(db.commitImportPage(doc, generation, 1, 2, 5, chunks))
         assertTrue(db.commitImportPage(doc, generation, 1, 2, 5, chunks))
-        assertEquals(1, db.chunkCount(kb)); assertEquals("hello", db.documentText(doc, 1))
+        assertEquals(0, db.chunkCount(kb)); assertEquals("hello",db.documentText(doc,1))
+        db.importStatus(doc,generation,"ready")
+        assertEquals(1,db.chunkCount(kb))
         db.resetImport(doc)
         assertEquals(0, db.chunkCount(kb))
         assertFalse(db.commitImportPage(doc, generation, 2, 2, 9, chunks))
@@ -134,7 +136,7 @@ class RegressionTest {
         assertEquals("preserved", db.listKbs().single().name)
         val c = chat(); val id = db.addMessage(c, "user", "upgraded")
         assertEquals(id, db.historyTo(c, id).single().id)
-        assertEquals(21, db.readableDatabase.version)
+        assertEquals(22, db.readableDatabase.version)
         assertNotNull(db.chatRevision(c))
     }
     @Test fun ancestorTraversalExcludesSiblingAndFutureAndHandlesCycles() {
@@ -251,7 +253,7 @@ class RegressionTest {
         val da=db.addDoc(a,"doc-a","txt"); val dbid=db.addDoc(b,"doc-b","txt")
         db.addChunks(a,da,listOf(Triple(1,"苹果水果",floatArrayOf(1f)),Triple(2,"苹果",floatArrayOf(0.9f)),Triple(3,"水果",floatArrayOf(0.8f))))
         db.addChunks(b,dbid,listOf(Triple(1,"苹果",floatArrayOf(0.7f)),Triple(2,"水果",floatArrayOf(0.6f))))
-        Hybrid.invalidate(a); Hybrid.invalidate(b)
+        db.setDocStatus(da,"ready");db.setDocStatus(dbid,"ready")
         val hits=Hybrid.searchMulti(db,listOf(a,b),"苹果",floatArrayOf(1f),mapOf(a to 1,b to 1),8)
         assertEquals(2,hits.size); assertEquals(setOf(da,dbid),hits.map { it.docId }.toSet())
         assertEquals(Hybrid.search(db,a,"苹果",floatArrayOf(1f),2),
@@ -510,4 +512,233 @@ class RegressionTest {
             assertEquals("preserve", db.messages(c).single().content)
         }
     }
+
+    @Test fun real034BackupFromAndroidMigratesInStage() {
+        val bytes=requireNotNull(javaClass.getResourceAsStream("/upgrade034.ophelia"))
+        val p=bytes.use { DataBackup.preview(context,db,"SampleOnly123".toCharArray(),it) }
+        assertEquals(1L,p.messages)
+        DataBackup.restore(context,db,p)
+        val old=db.listChats("chat").single()
+        assertEquals("Upgrade_034_Keep",db.messages(old.id).single().content)
+        assertTrue(AppNetwork.offline(db))
+    }
+
+    private fun document(kb:Long,name:String,text:String,page:Int=1):Long {
+        val d=db.addDoc(kb,name,"text")
+        val gen=db.importGeneration(d)!!
+        db.commitImportPage(d,gen,page,page,text.length,listOf(Triple(page,text,floatArrayOf(1f))),text)
+        db.importStatus(d,gen,"ready")
+        return d
+    }
+
+    @Test fun emptyScopeRevisionsArchivedEditAndPrivateCloud() {
+        val a=db.createKb("A")
+        val b=db.createKb("B")
+        val first=document(a,"A","A-17")
+        val second=document(b,"B","B-17")
+        val id=db.createChat("work","work",null,a)
+        val row=db.chatById(id)!!
+        val before=Library.resolve(db,row)
+        assertEquals(listOf(first),before.docs)
+        db.updateChatKbs(id,null)
+        assertTrue(Library.resolve(db,row).docs.isEmpty())
+        assertEquals("[]",db.chatById(id)!!.kbs)
+        assertNull(db.chatById(id)!!.kbId)
+        db.updateChatKbs(id,"[$a,$b]")
+        db.setSetting("private_$b","1")
+        db.setSetting("sel_chat","cloud:123")
+        Library.change(db,id,"documents","[$first]")
+        val src=Library.resolve(db,row)
+        assertTrue(src.local)
+        assertFalse(ModelPrefs.isCloud(ModelPrefs.forTask(db,src.local,false)))
+        assertNotEquals(before.key,src.key)
+        assertFalse(second in src.docs)
+        val msg=db.addMessage(id,"assistant","answer",citations="[]",scopeKey=src.key)
+        db.updateMessageContent(msg,"changed")
+        assertNull(db.messages(id).single().citations)
+    }
+
+    @Test fun versionActivatesOnlyOnSuccessAndStaleLinksAreVisible() {
+        val k=db.createKb("A")
+        val old=document(k,"file","青岚 7天")
+        val new=db.addDoc(k,"file")
+        db.writableDatabase.execSQL("UPDATE library_doc SET replaces=? WHERE id=?",arrayOf(old,new))
+        db.addChunks(k,new,listOf(Triple(1,"青岚 14天",floatArrayOf(1f))))
+        val gen=db.importGeneration(new)!!
+        db.importStatus(new,gen,"failed")
+        assertEquals(old,Hybrid.search(db,k,"青岚",floatArrayOf()).single().docId)
+        db.importStatus(new,gen,"ready")
+        assertEquals(new,Hybrid.search(db,k,"青岚",floatArrayOf()).single().docId)
+        val r=JSONObject().put("docId",old).put("version","1")
+        assertTrue(Knowledge.stale(db,r).isNotEmpty())
+        db.deleteDoc(old)
+        assertEquals("来源已删除",Knowledge.stale(db,r))
+    }
+
+    @Test fun evidenceQuotationAndEndOfPassage() {
+        val hit=Hit(1,"doc",1,"甲".repeat(320)+"青岚期限 14 天（定制品除外）",1f)
+        val clipped=ContextBuilder.excerpt(hit,"青岚",100)
+        assertTrue("除外" in clipped.text)
+        assertEquals("",Knowledge.checkQuotes("“定制品除外”[1]",listOf(clipped)))
+        assertTrue("不符" in Knowledge.checkQuotes("“定制品可退”[1]",listOf(clipped)))
+        assertTrue("超出" in Knowledge.checkQuotes("错误[2]",listOf(clipped)))
+    }
+
+    @Test fun csvMultilineAndHeadingRepeat() {
+        val file=File(context.cacheDir,"sample.csv")
+        file.writeText("商品,金额（元）,备注\n青岚,13,\"首行\n第二行\"\n"+(3..120).joinToString("\n") { "物料$it,$it,普通" })
+        val rows=Extract.extract(context,file,"csv")
+        assertTrue(rows.size>2 && rows.all { "金额（元）" in it.second })
+        assertTrue("首行\n第二行" in rows.first().second)
+        assertTrue("行120" in rows.last().second)
+    }
+
+    @Test fun offlineDeleteClearsSavedSelection() {
+        val id=db.addCloudModel("chat","test","https://example.test","sample","model",null)
+        db.setSetting("sel_chat","cloud:$id")
+        db.setSetting("llm_key","old")
+        AppNetwork.setOffline(db,true)
+        db.deleteCloudModel(id)
+        AppNetwork.setOffline(db,false)
+        assertFalse(ModelPrefs.isCloud(ModelPrefs.chatSel(db)))
+        assertTrue(db.getSetting("llm_key").isNullOrEmpty())
+    }
+
+    /** Synthetic corpus. No inference or OCR engine is invoked here. */
+    @Test fun sixtyAnnotatedRetrievalCases() {
+        val a=db.createKb("current")
+        val b=db.createKb("earlier")
+        val hidden=db.createKb("unselected")
+        val known=mutableMapOf<String,Long>()
+        val rows=requireNotNull(javaClass.getResourceAsStream("/questions.tsv")).bufferedReader().readLines().drop(1)
+        assertEquals(60,rows.size)
+        rows.forEach { line ->
+            val p=line.split('\t')
+            val name=p[1]
+            val page=p[2].toInt()
+            if(name !in known && p[5]!="none") {
+                known[name]=document(a,name,p[5],page)
+            }
+            if(p[6]!="none") known["old-$name"]=document(b,"old-$name",p[6],page)
+            document(hidden,"unselected",p[3]+" OUTSIDE_SCOPE")
+        }
+        val id=db.createChat("work","evaluation",null,a)
+        for(line in rows) {
+            val p=line.split('\t')
+            val compare=p[0]=="compare"
+            db.updateChatKbs(id,if(compare) "[$a,$b]" else "[$a]")
+            val source=Library.resolve(db,db.chatById(id)!!)
+            val history=if(p[4]=="none") emptyList() else listOf(MessageRow(1,id,"user",p[4],1))
+            val f=Knowledge.search(context,db,source,p[3],history,"") {floatArrayOf()}
+            assertTrue(line,f.hits.none { it.kbId==hidden })
+            if(p[5]=="none") {
+                assertTrue(line,f.reason.isNotBlank())
+                continue
+            }
+            val needed=if(compare) listOf(p[5],p[6]) else listOf(p[5])
+            val sent=ContextBuilder.hits(f.usable,300,1600,5,f.query)
+            assertEquals(line,"",f.reason)
+            for(quote in needed) {
+                assertTrue(line,f.hits.take(5).any { quote in it.text && it.page==p[2].toInt() })
+                assertTrue(line,sent.any { quote in it.text })
+            }
+        }
+    }
+
+
+    @Test fun columnMathFiltersAndRejectsNonNumericalCells() {
+        val kb=db.createKb("rows")
+        val d=db.addDoc(kb,"data.csv","csv")
+        val gen=db.importGeneration(d)!!
+        val body="【表格】sku,价格（元）,备注\n行2\tA-12,10,\"样本\n第二行\"\n行3\tA-17,20.75,普通"
+        db.commitImportPage(d,gen,1,1,body.length,emptyList(),body)
+        assertTrue("合计 30.75" in ColumnStats.compute(db,db.docById(d)!!,"2","",""))
+        assertTrue("合计 10" in ColumnStats.compute(db,db.docById(d)!!,"2","A-12",""))
+        assertThrows(IllegalArgumentException::class.java) {ColumnStats.compute(db,db.docById(d)!!,"1","","")}
+    }
+
+    @Test fun versionedLightBackupPreservesOriginalNotesAndRebuildsSearch() {
+        val kb=db.createKb("sample")
+        val d=document(kb,"manual","青岚 A-17 退货期限为14天（定制品除外）")
+        val id=db.createChat("work","test",null,kb)
+        val row=db.chatById(id)!!
+        val src=Library.resolve(db,row)
+        Library.record(db,src)
+        val f=Knowledge.search(context,db,src,"A17",emptyList(),"") {floatArrayOf()}
+        assertTrue(f.usable.isNotEmpty())
+        val q=db.addMessage(id,"user","A17",scopeKey=src.key)
+        val refs=Knowledge.refs(f,f.hits,"期限为14天[1]")
+        db.addMessage(id,"assistant","期限为14天[1]",q,citations=refs,scopeKey=src.key)
+        Projects.save(db,row,db.messages(id).last(),Knowledge.references(refs))
+        db.setSetting("allowed_cloud_32","https://example.test")
+        val out=java.io.ByteArrayOutputStream()
+        val password="demoTest123".toCharArray()
+        DataBackup.export(context,db,password,out,false)
+        db.deleteKb(kb)
+        DataBackup.restore(context,db,DataBackup.preview(context,db,password,out.toByteArray().inputStream()))
+        assertTrue("ophelia://source/$d/1" in Projects.markdown(db,kb))
+        assertEquals(0,db.chunksOfKb(kb).single().emb.size)
+        assertNull(db.getSetting("allowed_cloud_32"))
+        assertEquals(d,Hybrid.search(db,kb,"青岚",floatArrayOf()).single().docId)
+        assertTrue(db.documentText(d,1).contains("定制品除外"))
+        db.updateChatKbs(id,null)
+        assertEquals(id,Library.affected(db,kb).single().id)
+    }
+
+    @Test fun savedModelPartInstallsWithoutRequest() {
+        AppNetwork.setOffline(db,true)
+        val folder=LocalModels.dir(context)
+        val part=File(folder,"test.bin.part").apply { writeText("test data") }
+        val spec=LocalModels.Spec("t","sample","test.bin","9","sample","https://example.test",part.length(),Catalog.sha256(part))
+        try {
+            val success=LocalModels.download(context,spec,null) {_,_->}.getOrThrow()
+            assertTrue(success.isFile)
+            assertEquals("test data",success.readText())
+            assertFalse(part.exists())
+        } finally {AppNetwork.setOffline(db,false)}
+    }
+
+    @Test fun simulatedStreamShowsOnlySelectedMaterials() {
+        AppNetwork.setOffline(db,false)
+        val a=db.createKb("allowed")
+        val b=db.createKb("excluded")
+        document(a,"public","A-17 可退 14 天（定制除外）")
+        document(b,"other","A-17 PRIVATE_MARKER")
+        val row=db.chatById(db.createChat("work","test",null,a))!!
+        val f=Knowledge.search(context,db,Library.resolve(db,row),"A-17",emptyList(),"") {floatArrayOf()}
+        val input=ContextBuilder.question("A-17",f.usable)
+        val received=java.util.concurrent.CompletableFuture<String>()
+        java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            val thread=kotlin.concurrent.thread(isDaemon=true) {
+                try {
+                    server.accept().use { socket ->
+                        socket.soTimeout=5000
+                        val stream=java.io.DataInputStream(socket.getInputStream())
+                        var size=0
+                        while(true) {
+                            val header=stream.readLine().orEmpty()
+                            if(header.isEmpty()) break
+                            if(header.startsWith("Content-Length:",true)) size=header.substringAfter(':').trim().toInt()
+                        }
+                        val body=ByteArray(size)
+                        stream.readFully(body)
+                        received.complete(String(body))
+                        val reply="data: {\"choices\":[{\"delta\":{\"content\":\"14 天（定制除外）[1]\"}}]}\n\ndata: [DONE]\n\n"
+                        val headers="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${reply.toByteArray().size}\r\nConnection: close\r\n\r\n"
+                        socket.getOutputStream().write((headers+reply).toByteArray())
+                    }
+                }catch(e:Exception) {received.completeExceptionally(e)}
+            }
+            val config=Llm.Config("http://127.0.0.1:${server.localPort}/v1","sample","fake")
+            val pieces=StringBuilder()
+            val reply=Llm.chatStream(config,Knowledge.instruction("严格资料",false),emptyList(),input,{pieces.append(it)}).getOrThrow()
+            thread.join(5000)
+            assertEquals("14 天（定制除外）[1]",reply)
+            assertEquals(reply,pieces.toString())
+            assertFalse("PRIVATE_MARKER" in received.get())
+            assertTrue("可退 14 天" in received.get())
+            assertTrue(Knowledge.references(Knowledge.refs(f,f.usable,reply)).single().getBoolean("used"))
+        }
+    }
+
 }

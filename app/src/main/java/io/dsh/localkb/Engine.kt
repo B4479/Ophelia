@@ -184,36 +184,4 @@ object Llm {
         return stream(config, messages, temperature, onDelta, canceller, params)
     }
 
-    fun answer(config: Config, question: String, hits: List<Hit>): Result<String> = runCatching {
-        val sys = "你是一个严谨的知识库助手。只能依据给定的资料片段回答；" +
-                "如果资料不足，直接说“资料中没有提到”。回答末尾用 [1][2] 标注引用的片段。"
-
-        val messages = JSONArray()
-        messages.put(JSONObject().put("role", "system").put("content", sys))
-        messages.put(
-            JSONObject().put("role", "user")
-                .put("content", ContextBuilder.question(question, hits))
-        )
-        val body = JSONObject()
-            .put("model", config.model)
-            .put("messages", messages)
-            .put("temperature", 0.2)
-            .put("stream", false)
-
-        val url = config.baseUrl.trimEnd('/') + "/chat/completions"
-        val req = Request.Builder()
-            .url(url)
-            .addHeader("Authorization", "Bearer ${config.apiKey}")
-            .addHeader("Content-Type", "application/json")
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            val text = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) error("HTTP ${resp.code}: ${text.take(300)}")
-            val json = JSONObject(text)
-            json.getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").getString("content")
-        }
-    }
 }

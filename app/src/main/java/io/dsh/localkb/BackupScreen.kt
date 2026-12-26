@@ -36,13 +36,14 @@ fun BackupScreen(db: Db, onBack: () -> Unit) {
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var vectors by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf("") }
     var preview by remember { mutableStateOf<DataBackup.Preview?>(null) }
     var allowMissing by remember { mutableStateOf(false) }
     var cleanup by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     val currentPreview by rememberUpdatedState(preview)
 
-    DisposableEffect(Unit) { onDispose { currentPreview?.close() } }
+    DisposableEffect(Unit) { onDispose { currentPreview?.let { p -> kotlin.concurrent.thread { p.close() } } } }
     BackHandler { if (!busy) onBack() }
 
     fun runTask(label: String, block: suspend () -> Unit) {
@@ -68,11 +69,11 @@ fun BackupScreen(db: Db, onBack: () -> Unit) {
         if (uri != null) runTask("正在加密导出，请保持应用打开…") {
             val secret = password.toCharArray()
             try {
-                withContext(Dispatchers.IO) {
+                val missing = withContext(Dispatchers.IO) {
                     checkNotNull(context.contentResolver.openOutputStream(uri, "wt")) { "无法写入所选位置" }
-                        .use { DataBackup.export(context, db, secret, it) }
+                        .use { DataBackup.export(context,db,secret,it,vectors) { details -> status=details } }
                 }
-                status = "导出完成。请妥善保管密码，并用导入预览检查文件。"
+                status = "导出完成，缺少 $missing 个引用文件。请妥善保管密码，用导入预览核对。"
                 password = ""
                 confirm = ""
             } finally { secret.fill(' ') }
@@ -104,6 +105,7 @@ fun BackupScreen(db: Db, onBack: () -> Unit) {
             Text("包含对话、记忆、已关联的附件、资料与索引、角色、世界书、个人设置和导入的音色。排除 API 密钥、调试日志、外部文件和下载的模型。换机后请重新配置密钥并下载模型。",
                 color = AppColors.muted)
             Text("密码至少 8 个字符，遗失后无法恢复。建议选择设备存储中的 Documents（文档）目录。", color = AppColors.text)
+        ToggleLine("包含向量索引（取消可减小备份，恢复后可从原件重建）",vectors) { if(!busy) vectors=it }
             OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("备份密码") },
                 enabled = !busy, modifier = Modifier.fillMaxWidth(), singleLine = true,
                 visualTransformation = PasswordVisualTransformation())
@@ -132,7 +134,7 @@ fun BackupScreen(db: Db, onBack: () -> Unit) {
         }
     }
     preview?.let { p ->
-        fun dismiss() { p.close(); preview = null; status = "已取消恢复，原有数据未变更" }
+        fun dismiss() { kotlin.concurrent.thread { p.close() }; preview = null; status = "已取消恢复，原有数据未变更" }
         AlertDialog(onDismissRequest = { if (!busy) dismiss() }, title = { Text("恢复前确认") },
             text = { Column { Text("共 " + p.chats + " 个会话、" + p.messages + " 条消息、" + p.documents +
                 " 份资料、" + p.books + " 本世界书和 " + p.files + " 个文件（" +

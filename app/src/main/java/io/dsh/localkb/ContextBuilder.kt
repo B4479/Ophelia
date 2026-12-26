@@ -13,17 +13,33 @@ object ContextBuilder {
         return (listOf(row.content) + parts).joinToString("\n\n")
     }
 
+    fun excerpt(hit: Hit,query: String,limit: Int): Hit {
+        val text=hit.text
+        if(text.length<=limit) return hit
+        val terms=Hybrid.tokenize(query).distinct()
+        val center=terms.mapNotNull { t -> text.indexOf(t,ignoreCase=true).takeIf { it>=0 }?.let { it to t.length } }
+            .maxByOrNull { it.second }?.first ?: 0
+        var start=(center-limit/3).coerceIn(0,text.length-limit)
+        val stop=text.lastIndexOfAny(charArrayOf('。','\n','！','？'),center-1)
+        if(stop>=0 && center-stop<limit/2) start=(stop+1).coerceAtMost(text.length-limit)
+        if(start>0 && text[start].isLowSurrogate()) start--
+        var end=(start+limit).coerceAtMost(text.length)
+        if(text[end-1].isHighSurrogate()) end--
+        return hit.copy(text=text.substring(start,end),position=hit.position+start)
+    }
+
     /** 返回的 text 就是实际发送的 text，引用与预算均使用这一列表。 */
-    fun hits(hits: List<Hit>, perChunk: Int, budget: Int, maxHits: Int): List<Hit> {
+    fun hits(hits: List<Hit>, perChunk: Int, budget: Int, maxHits: Int, query: String=""): List<Hit> {
         val included = ArrayList<Hit>()
         var remaining = budget
         for (hit in hits.take(maxHits.coerceAtLeast(0))) {
             val overhead = hit.docName.length + 32
             val available = minOf(perChunk, remaining - overhead)
             if (available <= 0) break
-            val text = PromptPolicy.trim(hit.text, available)
-            if (text.isBlank()) continue
-            included.add(hit.copy(text = text))
+            val slice=excerpt(hit,query,available)
+            val text=slice.text
+            if(text.isBlank()) continue
+            included.add(slice)
             remaining -= overhead + text.length
         }
         return included
@@ -32,7 +48,7 @@ object ContextBuilder {
     fun question(text: String, hits: List<Hit>): String {
         if (hits.isEmpty()) return text
         return "问题：" + text + "\n\n资料片段：\n" + hits.mapIndexed { i, h ->
-            "[" + (i + 1) + "]《" + h.docName + "》第" + h.page + "段\n" + h.text
+            "[${i+1}]《${h.docName}》 ${h.version} ${h.location}\n${h.text}"
         }.joinToString("\n\n")
     }
 
@@ -72,14 +88,15 @@ object ContextBuilder {
             }
             set(PromptPolicy.trim(text, lo))
         }
-        fitText(system) { prefix = it }
-        fitText(attachment) { extra = it }
-        if (attachment.isNotBlank()) require(extra.length >= minOf(attachment.length, 32)) {
-            "上下文不足以读取附件，请缩短问题或降低最大输出长度"
-        }
-        for (hit in candidates) {
+        fitText(system.take(240)) { prefix=it }
+        for(hit in candidates) {
             hits.add(hit)
-            if (!fits()) hits.removeAt(hits.lastIndex)
+            if(!fits()) hits.removeAt(hits.lastIndex)
+        }
+        if(system.length>240) fitText(system) { prefix=it }
+        fitText(attachment) { extra = it }
+        if (attachment.isNotBlank() && hits.isEmpty()) require(extra.length >= minOf(attachment.length, 32)) {
+            "上下文不足以读取附件，请缩短问题或降低最大输出长度"
         }
         // 只保留从用户发言开始的完整历史。
         val recent = history.takeLast(12)

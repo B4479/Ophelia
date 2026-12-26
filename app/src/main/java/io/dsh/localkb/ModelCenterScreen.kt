@@ -153,7 +153,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                         val selected = currentSel() == "cloud:${cm.id}"
                         ModelRow(
                             icon = { Icon(Icons.Filled.CloudQueue, null, tint = AppColors.accent, modifier = Modifier.size(26.dp)) },
-                            name = cm.name,
+                            name = cm.name+if(cm.apiKey.isBlank()) " · 密钥待配置" else "",
                             desc = cm.notes?.takeIf { it.isNotBlank() } ?: "${cm.model} · ${cm.baseUrl}",
                             source = "云端 · ${cm.model}",
                             selected = selected,
@@ -215,6 +215,9 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                     }
                                 }
                                 !installed -> {
+                                val parts=listOfNotNull(Catalog.file(context,m),Catalog.mmprojFile(context,m))
+                                    .map { java.io.File(it.path+".part") }.filter { it.exists() }
+                                if(parts.isNotEmpty()) TextButton(onClick={ parts.forEach { it.delete() };tick++ }) { Text("清理临时文件") }
                                     Button(enabled = !offline,
                                         onClick = {
                                             val cancel = StreamCanceller()
@@ -230,6 +233,8 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                                 installing = installing - m.id
                                                 progress = progress - m.id
                                                 if (r.isFailure) {
+                                            android.widget.Toast.makeText(context,"下载失败，可重试 · "+r.exceptionOrNull()?.message,android.widget.Toast.LENGTH_LONG).show()
+                                            tick++
                                                     db.log("model_download_failed", null, m.id)
                                                 } else {
                                                     tick++
@@ -312,14 +317,8 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                     if (cloud != null) {
                         scope.launch {
                             withContext(Dispatchers.IO) { db.deleteCloudModel(cloud.id) }
-                            if (ModelPrefs.chatSel(db) == "cloud:${cloud.id}") {
-                                ModelPrefs.setSel(db, ModelPrefs.KEY_CHAT, ModelPrefs.DEFAULT_CHAT)
-                                selChat = ModelPrefs.DEFAULT_CHAT
-                            }
-                            if (ModelPrefs.visionSel(db) == "cloud:${cloud.id}") {
-                                ModelPrefs.setSel(db, ModelPrefs.KEY_VISION, ModelPrefs.DEFAULT_VISION)
-                                selVision = ModelPrefs.DEFAULT_VISION
-                            }
+                            selChat=ModelPrefs.chatSel(db)
+                            selVision=ModelPrefs.visionSel(db)
                             reloadCloud()
                         }
                     } else if (local != null) {

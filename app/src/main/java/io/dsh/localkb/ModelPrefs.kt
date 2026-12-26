@@ -27,6 +27,13 @@ object ModelPrefs {
         return sel(db, key + "_local", fallback).takeIf { localModel(it) != null } ?: fallback
     }
 
+    fun forTask(db:Db,privateTask:Boolean,vision:Boolean):String {
+        val base=if(vision) visionSel(db) else chatSel(db)
+        if(!privateTask || !isCloud(base)) return base
+        val fallback=if(vision) DEFAULT_VISION else DEFAULT_CHAT
+        val key=if(vision) KEY_VISION else KEY_CHAT
+        return sel(db,key+"_local",fallback).takeUnless { isCloud(it) } ?: fallback
+    }
     fun chatSel(db: Db) = active(db, KEY_CHAT, DEFAULT_CHAT)
     fun visionSel(db: Db) = active(db, KEY_VISION, DEFAULT_VISION)
     fun embedSel(db: Db): String = sel(db, KEY_EMBED, DEFAULT_EMBED)

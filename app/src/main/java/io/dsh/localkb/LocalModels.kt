@@ -21,43 +21,6 @@ object LocalModels {
         val sha256: String? = null,
     )
 
-    /** 向量模型（内置在 APK 的 assets 里，只读展示）。 */
-    const val EMBEDDING_NAME = "bge-small-zh-v1.5"
-    const val EMBEDDING_SIZE = "24 MB"
-    const val EMBEDDING_DIM = 512
-    const val EMBEDDING_NOTE = "中文向量检索（知识库检索用），随 APK 内置，始终在本机运行"
-
-    val QWEN = Spec(
-        id = "qwen2.5-1.5b-instruct-q4km",
-        name = "Qwen2.5-1.5B-Instruct",
-        fileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-        sizeLabel = "1.0 GB",
-        note = "中文对话，Q4_K_M 量化，纯 CPU 推理",
-        url = "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-    )
-
-    val VISION = Spec(
-        id = "qwen2-vl-2b-instruct-q4km",
-        name = "Qwen2-VL-2B-Instruct（本地识图）",
-        fileName = "Qwen2-VL-2B-Instruct-Q4_K_M.gguf",
-        sizeLabel = "986 MB",
-        note = "端侧看图/识图，Q4_K_M 量化，纯 CPU",
-        url = "https://modelscope.cn/api/v1/models/ggml-org/Qwen2-VL-2B-Instruct-GGUF/repo" +
-            "?Revision=master&FilePath=Qwen2-VL-2B-Instruct-Q4_K_M.gguf",
-    )
-
-    val VISION_MMPROJ = Spec(
-        id = "qwen2-vl-2b-mmproj-q8",
-        name = "Qwen2-VL-2B 视觉编码器",
-        fileName = "mmproj-Qwen2-VL-2B-Instruct-Q8_0.gguf",
-        sizeLabel = "710 MB",
-        note = "识图必须的投影器（mmproj）",
-        url = "https://modelscope.cn/api/v1/models/ggml-org/Qwen2-VL-2B-Instruct-GGUF/repo" +
-            "?Revision=master&FilePath=mmproj-Qwen2-VL-2B-Instruct-Q8_0.gguf",
-    )
-
-    fun chat(context: Context): Spec = QWEN
-
     fun dir(context: Context): File {
         val d = File(context.filesDir, "models")
         if (!d.exists()) d.mkdirs()
@@ -65,21 +28,6 @@ object LocalModels {
     }
 
     fun file(context: Context, spec: Spec): File = File(dir(context), spec.fileName)
-
-    fun isInstalled(context: Context, spec: Spec): Boolean {
-        val f = file(context, spec)
-        return f.isFile && f.length() > 100L * 1024 * 1024
-    }
-
-    fun installedBytes(context: Context, spec: Spec): Long {
-        val f = file(context, spec)
-        return if (f.isFile) f.length() else 0L
-    }
-
-    fun delete(context: Context, spec: Spec): Boolean {
-        LocalLlm.unload()
-        return runCatching { file(context, spec).delete() }.getOrDefault(false)
-    }
 
     /** 下载到 .part，完成后改名；支持断点续传（Range）。 */
     @Synchronized
@@ -99,6 +47,7 @@ object LocalModels {
             .build()
 
         val start = if (part.exists()) part.length() else 0L
+        if(start==0L || start!=spec.sizeBytes || spec.sha256.isNullOrBlank()) {
         val req = Request.Builder()
             .url(spec.url)
             .apply { if (start > 0) addHeader("Range", "bytes=$start-") }
@@ -108,6 +57,18 @@ object LocalModels {
         val call = client.newCall(req)
         canceller?.call = call
         call.execute().use { resp ->
+            if(resp.code==416 && start>0) {
+                val total=resp.header("Content-Range")?.substringAfterLast("/")?.toLongOrNull()
+                if(total==null || total!=start || spec.sha256.isNullOrBlank()) {
+                    resp.close()
+                    val retry=client.newCall(Request.Builder().url(spec.url).get().build())
+                    canceller?.call=retry
+                    retry.execute().use { fresh ->
+                        check(fresh.code==200) { "无法重新下载，HTTP ${fresh.code}" }
+                        writeBody(fresh,part,0,canceller,onProgress)
+                    }
+                }
+            } else {
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
 
             // 断点续传必须拿到 206，且 Content-Range 起点与本地长度一致；否则从头重下
@@ -128,6 +89,8 @@ object LocalModels {
             } else {
                 writeBody(resp, part, if (resuming) start else 0L, canceller, onProgress)
             }
+            }
+        }
         }
         if (canceller?.cancelled == true) throw java.util.concurrent.CancellationException()
         if (spec.sizeBytes > 0 && part.length() != spec.sizeBytes) error("下载长度不符")

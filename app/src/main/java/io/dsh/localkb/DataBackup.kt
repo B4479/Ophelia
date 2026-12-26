@@ -12,8 +12,15 @@ import java.util.UUID
 
 /** 只接受本应用当前架构的表、列与文件目录。备份内不包含可执行的 SQL。 */
 object DataBackup {
-    private val tables = listOf("setting", "cloud_model", "model_source", "kb", "doc", "chunk",
+    private val legacyTables = listOf("setting", "cloud_model", "model_source", "kb", "doc", "chunk",
         "character", "lorebook", "lore_entry", "chat", "chat_lore", "message", "turn_memory", "chat_summary")
+    private val tables = legacyTables + listOf("library_doc","source_unit","project_note")
+    @Volatile var busy = false
+        private set
+    private const val FORMAT = "ophelia-tables-2"
+    private fun insert(sql: SQLiteDatabase, name: String, row: ContentValues) {
+        if (name=="library_doc") sql.replaceOrThrow(name,null,row) else sql.insertOrThrow(name,null,row)
+    }
     private val roots = listOf("docs", "attachments", "avatars", "backgrounds", "voices", "ambience")
     private const val MARKER = "backup_restore_id"
     private val excluded = setOf("llm_key", "vision_key", MARKER, "credentials_encrypted_v1")
@@ -41,7 +48,7 @@ object DataBackup {
 
     private fun checkIdle(db: SQLiteDatabase) {
         check(DatabaseUtils.longForQuery(db,
-            "SELECT count(*) FROM doc WHERE status IN ('parsing','embedding','queued','paused') AND src_path IS NOT NULL", null) == 0L) {
+            "SELECT count(*) FROM doc WHERE status='copying' OR status IN ('parsing','embedding','queued','paused') AND src_path IS NOT NULL", null) == 0L) {
             "请等待资料导入结束后再操作"
         }
     }
@@ -58,6 +65,7 @@ object DataBackup {
                     else -> row.put(name, c.getString(i))
                 }
                 if (table == "setting" && row.getAsString("k") in excluded) continue
+                if(table=="setting" && row.getAsString("k").startsWith("allowed_cloud_")) continue
                 if (table == "cloud_model") row.put("api_key", "")
                 block(row)
             }
@@ -114,20 +122,30 @@ object DataBackup {
         }
     }
 
-    fun export(context: Context, db: Db, password: CharArray, out: OutputStream) = synchronized(lock) {
+    fun export(context: Context, db: Db, password: CharArray, out: OutputStream,
+               vectors:Boolean=true, progress: (String)->Unit = {}): Int = synchronized(lock) {
+        busy = true
+        try {
         val sql = db.writableDatabase
         val base = context.filesDir.canonicalFile
         val references = linkedSetOf<String>()
         BackupStream.write(out, password) { data ->
+            data.writeUTF(FORMAT)
             sql.beginTransaction()
             try {
                 checkIdle(sql)
                 for (table in tables) {
+                    progress("正在导出数据表 $table")
                     val fields = columns(sql, table)
                     data.writeUTF(table)
                     data.writeInt(fields.size)
                     fields.forEach { data.writeUTF(it) }
                     rows(sql, table) { row ->
+                    if (!vectors && table=="chunk") row.put("emb",ByteArray(0))
+                    if (!vectors && table=="library_doc") {
+                        row.put("profile","keyword")
+                        row.put("problem","轻量备份 · 仅关键词，可从原件重建向量")
+                    }
                         mapFiles(table, row) { path, root ->
                             val relative = root + "/" + File(path).name
                             validatePath(relative)
@@ -146,6 +164,10 @@ object DataBackup {
                     }
                     data.writeBoolean(false)
                 }
+                sql.setTransactionSuccessful()
+            } finally { sql.endTransaction() }
+            val required = references.sumOf { File(base,it).length() }
+            progress("原件约 ${required/1024} KB，正在复制…")
                 val buffer = ByteArray(65536)
                 for (root in roots) {
                     val folder = File(base, root)
@@ -156,21 +178,29 @@ object DataBackup {
                         if (root != "voices" && root != "ambience" && path !in references) continue
                         validatePath(path)
                         data.writeUTF(path)
+                    progress("正在备份 $path")
+                    references.remove(path)
                         val length = file.length()
                         data.writeLong(length)
                         file.inputStream().use { copyExactly(it, data, length, buffer) }
                     }
                 }
                 data.writeUTF("")
-                sql.setTransactionSuccessful()
-            } finally { sql.endTransaction() }
         }
+        references.size
+        } finally { busy = false }
     }
 
     private fun readTables(data: DataInputStream, stage: SQLiteDatabase, base: File, references: MutableSet<String>) {
-        for (table in tables) {
-            require(data.readUTF() == table)
-            val expected = columns(stage, table)
+        val first = data.readUTF()
+        val legacy = first == "setting"
+        require(legacy || first == FORMAT) { "不支持的备份版本" }
+        for (table in if(legacy) legacyTables else tables) {
+            if (!legacy || table != "setting") require(data.readUTF()==table)
+            val expected = columns(stage,table).filterNot {
+                legacy && ((table=="message" && it in setOf("state","scope_key")) ||
+                    (table=="chunk" && it=="position"))
+            }
             require(data.readInt() == expected.size)
             val fields = List(expected.size) { data.readUTF() }
             require(fields.toSet() == expected.toSet())
@@ -184,7 +214,10 @@ object DataBackup {
                     4 -> row.put(name, String(data.bytes(), Charsets.UTF_8))
                     else -> error("未知的数据类型")
                 }
-                if (table == "setting") require(row.getAsString("k") !in excluded)
+                if(table=="setting") {
+                    val key=row.getAsString("k")
+                    require(key !in excluded && !key.startsWith("allowed_cloud_"))
+                }
                 if (table == "cloud_model") require(row.getAsString("api_key") == "")
                 mapFiles(table, row) { path, root ->
                     validatePath(path)
@@ -192,9 +225,12 @@ object DataBackup {
                     references.add(path)
                     File(base, path).absolutePath
                 }
-                stage.insertOrThrow(table, null, row)
+                insert(stage,table,row)
             }
         }
+        if (legacy) Library.upgradeLegacy(stage)
+        require(!stage.rawQuery("""SELECT 1 FROM chunk c LEFT JOIN doc d ON c.doc_id=d.id
+            WHERE d.id IS NULL OR c.kb_id<>d.kb_id LIMIT 1""",null).use { it.moveToFirst() })
     }
 
     fun preview(context: Context, db: Db, password: CharArray, input: InputStream): Preview {
@@ -277,7 +313,8 @@ object DataBackup {
                 sql.delete("turn_memory", null, null)
                 sql.delete("debug_log", null, null)
                 for (name in tables.asReversed()) sql.delete(name, null, null)
-                for (name in tables) rows(stage, name) { sql.insertOrThrow(name, null, it) }
+                for (name in tables) rows(stage,name) { insert(sql,name,it) }
+                sql.delete("file_cleanup",null,null)
                 db.setSetting(MARKER, token)
                 db.setSetting("credentials_encrypted_v1", "1")
                 db.setSetting(AppNetwork.KEY, "1")
@@ -296,7 +333,7 @@ object DataBackup {
             }
         }
         AppNetwork.refresh(db)
-        Hybrid.clear()
+        Hybrid.prepare(db)
         LoreSticky.clearAll()
         preview.close()
     }

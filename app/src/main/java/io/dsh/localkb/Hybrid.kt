@@ -1,164 +1,150 @@
 package io.dsh.localkb
 
-import kotlin.math.ln
+import android.database.sqlite.SQLiteDatabase
+import java.text.Normalizer
+import java.util.PriorityQueue
 
-/**
- * Hybrid retrieval: dense cosine (bge-small-zh) + BM25 over Chinese char bigrams.
- * Both legs run on-device; scores are min-max normalised and blended.
- */
+/** Built once per chunk. Index terms are ASCII so vendor FTS tokenizers agree on Han and identifiers. */
 object Hybrid {
-
-    private class CacheEntry(val chunks: List<StoredChunk>, val count: Int)
-
-    @Volatile
-    private var cache: MutableMap<Long, CacheEntry> = java.util.concurrent.ConcurrentHashMap()
-
-    fun clear() = cache.clear()
-
-    fun invalidate(kbId: Long) {
-        cache.remove(kbId)
-    }
-
-    fun chunks(db: Db, kbId: Long): List<StoredChunk> {
-        val count = db.chunkCount(kbId)
-        cache[kbId]?.let { if (it.count == count) return it.chunks }
-        val loaded = db.chunksOfKb(kbId)
-        cache[kbId] = CacheEntry(loaded, loaded.size)
-        return loaded
-    }
-
-    /** Chinese-friendly tokens: CJK char bigrams + lowercase latin words. */
-    fun tokenize(text: String): List<String> {
-        val out = ArrayList<String>(text.length)
-        val word = StringBuilder()
-        var prevCjk: Char? = null
-
-        fun flushWord() {
-            if (word.length >= 2) out.add(word.toString().lowercase())
-            word.setLength(0)
-        }
-
-        for (ch in text) {
-            when {
-                ch.code in 0x4E00..0x9FFF || ch.code in 0x3400..0x4DBF -> {
-                    flushWord()
-                    val p = prevCjk
-                    if (p != null) out.add("$p$ch")
-                    prevCjk = ch
-                }
-                ch.isLetterOrDigit() -> {
-                    prevCjk = null
-                    word.append(ch)
-                }
-                else -> {
-                    prevCjk = null
-                    flushWord()
+    private val lex = Regex("""[\p{IsHan}]+|[a-z0-9]+(?:[._/-][a-z0-9]+)*""")
+    private val filler = setOf("什么","多少","可以","如何","怎么","是否","哪些","目前","资料","根据","比较","对比","这个","那个","请问","情况","规定","需要","分别","变化")
+    fun norm(s: String) = Normalizer.normalize(s, Normalizer.Form.NFKC).lowercase().trim()
+    fun tokenize(s: String, building: Boolean = false) = buildList {
+        for (m in lex.findAll(norm(s))) {
+            val t = m.value
+            if(t.first().code>127) {
+                if(building || t.length==1 && s.trim().length<=2) addAll(t.map { it.toString() })
+                addAll(t.windowed(2).filterNot { it in filler })
+            } else {
+                add(t)
+                val compact = t.filter { it.isLetterOrDigit() }
+                if(compact!=t) {
+                    add(compact)
+                    if(building) addAll(t.split(Regex("[._/-]")))
                 }
             }
         }
-        flushWord()
-        return out
-    }
+    }.filter { it.length in 1..96 }
 
-    /** 多库统一归一化：所有库候选放在一起做 min-max，再按 0.65/0.35 融合。 */
-    fun searchMulti(
-        db: Db,
-        kbIds: List<Long>,
-        query: String,
-        queryVec: FloatArray,
-        topKPerKb: Map<Long, Int>,
-        finalK: Int = 8,
-    ): List<Hit> {
-        data class Cand(val chunk: StoredChunk, val dense: Double, val bm25: Double, val kbId: Long)
-        val cands = ArrayList<Cand>()
-        for (kbId in kbIds) {
-            val chunks = chunks(db, kbId)
-            if (chunks.isEmpty()) continue
-            val (bm25, dense) = score(chunks, query, queryVec)
-            for (i in chunks.indices) cands.add(Cand(chunks[i], dense[i], bm25[i], kbId))
-        }
-        if (cands.isEmpty()) return emptyList()
-        val nb = minmax(cands.map { it.bm25 }.toDoubleArray())
-        val nd = minmax(cands.map { it.dense }.toDoubleArray())
-        val counts = HashMap<Long, Int>()
-        val order = (0 until cands.size).sortedByDescending { 0.65 * nd[it] + 0.35 * nb[it] }
-            .filter { i ->
-                val id = cands[i].kbId
-                val used = counts[id] ?: 0
-                if (used >= (topKPerKb[id] ?: 5).coerceAtLeast(0)) false
-                else { counts[id] = used + 1; true }
-            }.take(finalK.coerceAtLeast(0))
-        return order.map { i ->
-            val c = cands[i]
-            Hit(c.chunk.docId, c.chunk.docName, c.chunk.page, c.chunk.text,
-                (0.65 * nd[i] + 0.35 * nb[i]).toFloat(), c.dense.toFloat())
-        }
+    private fun encoded(term: String) = "x"+term.map { it.code.toString(16).padStart(4,'0') }.joinToString("")
+    fun index(sql: SQLiteDatabase, id: Long, text: String) {
+        val words = tokenize(text,true)
+        sql.execSQL("INSERT OR REPLACE INTO terms(docid,tokens) VALUES(?,?)",arrayOf(id,words.joinToString(" ",transform=::encoded)))
+        sql.execSQL("INSERT OR REPLACE INTO indexed_chunk VALUES(?,?)",arrayOf(id,text.length))
     }
-
-    private fun minmax(a: DoubleArray): DoubleArray {
-        var lo = Double.MAX_VALUE
-        var hi = -Double.MAX_VALUE
-        for (v in a) { if (v < lo) lo = v; if (v > hi) hi = v }
-        val range = hi - lo
-        return if (range < 1e-9) DoubleArray(a.size) { 0.0 } else DoubleArray(a.size) { (a[it] - lo) / range }
-    }
-
-    private fun score(chunks: List<StoredChunk>, query: String, queryVec: FloatArray): Pair<DoubleArray, DoubleArray> {
-        val qTerms = tokenize(query).distinct()
-        val docs = chunks.map { tokenize(it.text) }
-        val n = docs.size
-        val nD = n.toDouble()
-        val avgLen = docs.sumOf { it.size }.toDouble() / nD
-        val df = HashMap<String, Int>()
-        for (d in docs) for (t in qTerms) if (d.contains(t)) df[t] = (df[t] ?: 0) + 1
-        val k1 = 1.2
-        val b = 0.75
-        val bm25 = DoubleArray(n)
-        for (i in docs.indices) {
-            val d = docs[i]
-            if (d.isEmpty()) continue
-            val len = d.size.toDouble()
-            var sc = 0.0
-            for (t in qTerms) {
-                val f = d.count { it == t }.toDouble()
-                if (f == 0.0) continue
-                val idf = ln(1 + (nD - (df[t] ?: 0) + 0.5) / ((df[t] ?: 0) + 0.5))
-                sc += idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * len / avgLen))
+    fun prepare(db: Db) {
+        var last=0L
+        while(db.transaction { sql ->
+            val batch = sql.rawQuery("""SELECT c.id,c.text FROM chunk c LEFT JOIN indexed_chunk i ON i.id=c.id
+                WHERE i.id IS NULL AND c.id>? ORDER BY c.id LIMIT 64""",arrayOf(last.toString())).use {
+                buildList { while(it.moveToNext()) add(it.getLong(0) to it.getString(1)) }
             }
-            bm25[i] = sc
-        }
-        val dense = DoubleArray(n) { cosine(queryVec, chunks[it].emb).toDouble() }
-        return bm25 to dense
+            batch.forEach { (id,text) -> index(sql,id,text);last=id }
+            batch.size==64
+        }) { Thread.yield() }
     }
 
-    fun search(db: Db, kbId: Long, query: String, queryVec: FloatArray, topK: Int = 5): List<Hit> {
-        val chunks = chunks(db, kbId)
-        if (chunks.isEmpty()) return emptyList()
+    fun search(db: Db,kbId: Long,query: String,queryVec: FloatArray,topK: Int=5) =
+        searchMulti(db,listOf(kbId),query,queryVec,mapOf(kbId to topK),topK)
 
-        val n = chunks.size
-        val (bm25, dense) = score(chunks, query, queryVec)
-
-        val nb = minmax(bm25)
-        val nd = minmax(dense)
-        val out = ArrayList<Hit>(topK)
-        val idx = (0 until n).sortedByDescending { 0.65 * nd[it] + 0.35 * nb[it] }.take(topK)
-        for (i in idx) {
-            val c = chunks[i]
-            out.add(
-                Hit(
-                    c.docId, c.docName, c.page, c.text,
-                    (0.65 * nd[i] + 0.35 * nb[i]).toFloat(),
-                    dense[i].toFloat()
-                )
-            )
+    private class Ranking(val limit: Int) {
+        private val queue = PriorityQueue<Pair<Long,Float>>(compareBy({it.second},{-it.first}))
+        fun offer(id: Long, score: Float) {
+            queue.add(id to score)
+            if(queue.size>limit) queue.remove()
         }
-        return out
+        fun ranks() = queue.sortedWith(compareByDescending<Pair<Long,Float>> { it.second }.thenBy { it.first })
+            .mapIndexed { index,pair -> pair.first to (index to pair.second) }.toMap()
     }
 
-    private fun cosine(a: FloatArray, b: FloatArray): Float {
-        val n = minOf(a.size, b.size)
-        var s = 0f
-        for (i in 0 until n) s += a[i] * b[i]
-        return s
+    fun location(kind: String, page: Int, body: String): String = when(kind) {
+        "pdf","pptx","image" -> "第 $page 页"
+        "epub" -> "第 $page 章"
+        "csv","xlsx" -> body.lineSequence().first().take(48)+" · 第 $page 组"
+        else -> "第 $page 节"
+    }
+
+    fun searchMulti(db: Db, kbIds: List<Long>, query: String, queryVec: FloatArray, topKs: Map<Long,Int>,
+                    topK: Int, scope: Sources?=null, compare: Boolean=false): List<Hit> {
+        if(kbIds.isEmpty() || scope?.docs?.isEmpty()==true) return emptyList()
+        val sql = db.readableDatabase
+        val q = norm(query)
+        val tokens = tokenize(query).distinct().take(48)
+        val phrases = Regex("""[“"]([^”"]+)[”"]""").findAll(q).map { it.groupValues[1] }.toList()
+        val filter = if(scope==null) "l.archived=0" else "d.id IN (${scope.docs.joinToString()})"
+        val base = """ FROM chunk c JOIN doc d ON c.doc_id=d.id AND c.kb_id=d.kb_id
+            JOIN library_doc l ON d.id=l.id JOIN kb k ON k.id=c.kb_id """
+        val where = " WHERE c.kb_id IN (${kbIds.joinToString()}) AND d.status='ready' AND $filter"+
+            (if(scope?.excluded.isNullOrEmpty()) "" else " AND c.id NOT IN (${scope!!.excluded.joinToString()})")
+        val lexRanks = mutableMapOf<Long,Ranking>()
+        val vecRanks = mutableMapOf<Long,Ranking>()
+        val pins = scope?.pins.orEmpty()
+        val group = if(compare) "d.id" else "c.kb_id"
+        if(tokens.isNotEmpty()) {
+            sql.rawQuery("SELECT c.id,$group,c.text,i.length,d.name"+base+
+                " JOIN terms ON terms.docid=c.id JOIN indexed_chunk i ON i.id=c.id"+where+" AND terms MATCH ?",
+                arrayOf(tokens.joinToString(" OR ",transform=::encoded))).use { c ->
+                while(c.moveToNext()) {
+                    val body = norm(c.getString(2))
+                    val compact=if(tokens.any { t -> t.any(Char::isDigit) }) body.replace(Regex("(?<=[a-z0-9])[._/-](?=[a-z0-9])"),"") else body
+                    val matches=tokens.count { it in body || it in compact }
+                    val exact=q in body || q in compact || phrases.any { it in body }
+                    val signal = when {
+                        exact -> 4
+                        matches>0 && (matches>=2 || tokens.size<=3 || tokens.any { t -> t.any(Char::isDigit) && t in body }) -> 3
+                        matches>0 -> 1
+                        else -> 0
+                    }
+                    val score = signal + (matches.toFloat()/tokens.size)*0.7f + 0.2f/(1+c.getInt(3)/350f)
+                    lexRanks.getOrPut(c.getLong(1)) { Ranking(32) }.offer(c.getLong(0),score)
+                }
+            }
+        }
+        if(queryVec.isNotEmpty()) {
+            sql.rawQuery("SELECT c.id,$group,c.emb"+base+where+" AND l.profile=? AND length(c.emb)=?",
+                arrayOf(Library.PROFILE,(queryVec.size*4).toString())).use { c ->
+                while (c.moveToNext()) {
+                    val v = bytesToFloats(c.getBlob(2))
+                    var score = 0f
+                    for(i in v.indices) score+=v[i]*queryVec[i]
+                    if(score.isFinite() && score>0.30f)
+                        vecRanks.getOrPut(c.getLong(1)) { Ranking(32) }.offer(c.getLong(0),score)
+                }
+            }
+        }
+        val kw = lexRanks.values.flatMap { it.ranks().entries }.associate { it.toPair() }
+        val vec = vecRanks.values.flatMap { it.ranks().entries }.associate { it.toPair() }
+        val names = if(q.isBlank()) emptyList() else sql.rawQuery("SELECT MIN(c.id)"+base+where+
+            " AND instr(lower(d.name),?)>0 GROUP BY d.id",arrayOf(q)).use {
+            buildList { while(it.moveToNext()) add(it.getLong(0)) }
+        }
+        val results = mutableListOf<Hit>()
+        for (batch in (pins+kw.keys+vec.keys+names).chunked(400)) {
+            sql.rawQuery("""SELECT c.id,d.id,d.name,c.page,c.text,c.kb_id,c.position,d.kind,l.version,k.name,l.active_date"""+
+                base+where+" AND c.id IN (${batch.joinToString()})",null).use { c ->
+                while(c.moveToNext()) {
+                    val id = c.getLong(0)
+                    val a=kw[id]
+                    val b=vec[id]
+                    val signal=when(id) { in pins -> 5; in names -> 4; else -> a?.second?.toInt() ?: 0 }
+                    val score=(if(signal>=4) signal.toFloat() else 0f)+(a?.let { 1f/(12+it.first) } ?: 0f)+
+                        (b?.let { 1f/(12+it.first) } ?: 0f)
+                    val page=c.getInt(3)
+                    val body=c.getString(4)
+                    results.add(Hit(c.getLong(1),c.getString(2),page,body,score,b?.second ?: 0f,id,c.getLong(5),
+                        location(c.getString(7),page,body),c.getInt(6),a!=null,
+                        c.getString(8)+c.getString(10).let { if(it.isBlank()) "" else " · $it" }, c.getString(9),signal))
+                }
+            }
+        }
+        val ordered = results.sortedWith(compareByDescending<Hit> { it.score }.thenBy { it.chunkId })
+        val accepted = mutableListOf<Hit>()
+        for(hit in ordered) {
+            if(accepted.any { it.docId==hit.docId && (it.text==hit.text ||
+                   (hit.page==it.page && kotlin.math.abs(hit.position-it.position)<minOf(it.text.length,hit.text.length)/2)) }) continue
+            if(!compare && accepted.count { it.kbId==hit.kbId } >= (topKs[hit.kbId] ?: 5)) continue
+            accepted.add(hit)
+        }
+        return (if(compare) (accepted.distinctBy { it.docId }+accepted).distinctBy { it.chunkId } else accepted).take(topK)
     }
 }

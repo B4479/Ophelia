@@ -1,0 +1,61 @@
+type	doc	location	question	previous	required	prior_required	allowed
+direct	青岚.txt	1	NX-110	none	青岚 NX-110 期限为 7 天，定制品除外。	none	current
+follow	青岚.txt	1	那期限呢？	青岚 NX-110	青岚 NX-110 期限为 7 天，定制品除外。	none	current
+direct	白夜.txt	2	白夜	none	白夜 NX-111 期限为 8 天，定制品除外。	none	current
+follow	白夜.txt	2	那期限呢？	白夜 NX-111	白夜 NX-111 期限为 8 天，定制品除外。	none	current
+direct	绯羽.txt	3	NX-112	none	绯羽 NX-112 期限为 9 天，定制品除外。	none	current
+follow	绯羽.txt	3	那期限呢？	绯羽 NX-112	绯羽 NX-112 期限为 9 天，定制品除外。	none	current
+direct	蓝桥.txt	4	蓝桥	none	蓝桥 NX-113 期限为 10 天，定制品除外。	none	current
+follow	蓝桥.txt	4	那期限呢？	蓝桥 NX-113	蓝桥 NX-113 期限为 10 天，定制品除外。	none	current
+direct	冬雪.txt	5	NX-114	none	冬雪 NX-114 期限为 11 天，定制品除外。	none	current
+follow	冬雪.txt	5	那期限呢？	冬雪 NX-114	冬雪 NX-114 期限为 11 天，定制品除外。	none	current
+direct	曜石.txt	6	曜石	none	曜石 NX-115 期限为 12 天，定制品除外。	none	current
+follow	曜石.txt	6	那期限呢？	曜石 NX-115	曜石 NX-115 期限为 12 天，定制品除外。	none	current
+direct	梧桐.txt	7	NX-116	none	梧桐 NX-116 期限为 13 天，定制品除外。	none	current
+follow	梧桐.txt	7	那期限呢？	梧桐 NX-116	梧桐 NX-116 期限为 13 天，定制品除外。	none	current
+direct	云溪.txt	8	云溪	none	云溪 NX-117 期限为 14 天，定制品除外。	none	current
+follow	云溪.txt	8	那期限呢？	云溪 NX-117	云溪 NX-117 期限为 14 天，定制品除外。	none	current
+direct	远山.txt	9	NX-118	none	远山 NX-118 期限为 15 天，定制品除外。	none	current
+follow	远山.txt	9	那期限呢？	远山 NX-118	远山 NX-118 期限为 15 天，定制品除外。	none	current
+direct	清荷.txt	10	清荷	none	清荷 NX-119 期限为 16 天，定制品除外。	none	current
+follow	清荷.txt	10	那期限呢？	清荷 NX-119	清荷 NX-119 期限为 16 天，定制品除外。	none	current
+direct	璃月.txt	11	NX-120	none	璃月 NX-120 期限为 17 天，定制品除外。	none	current
+compare	璃月.txt	11	比较璃月 NX-120两个版本	none	璃月 NX-120 期限为 17 天，定制品除外。	璃月 NX-120 期限为 10 天，拆封除外。	current,earlier
+direct	晨星.txt	12	晨星	none	晨星 NX-121 期限为 18 天，定制品除外。	none	current
+compare	晨星.txt	12	比较晨星 NX-121两个版本	none	晨星 NX-121 期限为 18 天，定制品除外。	晨星 NX-121 期限为 11 天，拆封除外。	current,earlier
+direct	落日.txt	13	NX-122	none	落日 NX-122 期限为 19 天，定制品除外。	none	current
+compare	落日.txt	13	比较落日 NX-122两个版本	none	落日 NX-122 期限为 19 天，定制品除外。	落日 NX-122 期限为 12 天，拆封除外。	current,earlier
+direct	鸣蝉.txt	14	鸣蝉	none	鸣蝉 NX-123 期限为 20 天，定制品除外。	none	current
+compare	鸣蝉.txt	14	比较鸣蝉 NX-123两个版本	none	鸣蝉 NX-123 期限为 20 天，定制品除外。	鸣蝉 NX-123 期限为 13 天，拆封除外。	current,earlier
+direct	夜莺.txt	15	NX-124	none	夜莺 NX-124 期限为 21 天，定制品除外。	none	current
+compare	夜莺.txt	15	比较夜莺 NX-124两个版本	none	夜莺 NX-124 期限为 21 天，定制品除外。	夜莺 NX-124 期限为 14 天，拆封除外。	current,earlier
+direct	木槿.txt	16	木槿	none	木槿 NX-125 期限为 22 天，定制品除外。	none	current
+compare	木槿.txt	16	比较木槿 NX-125两个版本	none	木槿 NX-125 期限为 22 天，定制品除外。	木槿 NX-125 期限为 15 天，拆封除外。	current,earlier
+direct	沧海.txt	17	NX-126	none	沧海 NX-126 期限为 23 天，定制品除外。	none	current
+compare	沧海.txt	17	比较沧海 NX-126两个版本	none	沧海 NX-126 期限为 23 天，定制品除外。	沧海 NX-126 期限为 16 天，拆封除外。	current,earlier
+direct	春风.txt	18	春风	none	春风 NX-127 期限为 24 天，定制品除外。	none	current
+compare	春风.txt	18	比较春风 NX-127两个版本	none	春风 NX-127 期限为 24 天，定制品除外。	春风 NX-127 期限为 17 天，拆封除外。	current,earlier
+direct	阿乐.txt	19	NX-128	none	阿乐 NX-128 期限为 25 天，定制品除外。	none	current
+compare	阿乐.txt	19	比较阿乐 NX-128两个版本	none	阿乐 NX-128 期限为 25 天，定制品除外。	阿乐 NX-128 期限为 18 天，拆封除外。	current,earlier
+direct	程尘.txt	20	程尘	none	程尘 NX-129 期限为 26 天，定制品除外。	none	current
+compare	程尘.txt	20	比较程尘 NX-129两个版本	none	程尘 NX-129 期限为 26 天，定制品除外。	程尘 NX-129 期限为 19 天，拆封除外。	current,earlier
+table	KL-301.csv	1	KL-301	none	第1行 KL-301 单价（元）26，不含税。	none	current
+absent	none	0	火星人口	none	none	none	current
+table	KL-302.csv	2	KL-302	none	第2行 KL-302 单价（元）27，不含税。	none	current
+absent	none	0	氢氧比例	none	none	none	current
+table	KL-303.csv	3	KL-303	none	第3行 KL-303 单价（元）28，不含税。	none	current
+absent	none	0	投资回报	none	none	none	current
+table	KL-304.csv	4	KL-304	none	第4行 KL-304 单价（元）29，不含税。	none	current
+absent	none	0	拉丁语词典	none	none	none	current
+table	KL-305.csv	5	KL-305	none	第5行 KL-305 单价（元）30，不含税。	none	current
+absent	none	0	山谷灯塔	none	none	none	current
+ocr_text	KL-306.pdf	6	KL-306	none	第6行 KL-306 单价（元）31，不含税。	none	current
+absent	none	0	雨量预测	none	none	none	current
+ocr_text	KL-307.pdf	7	KL-307	none	第7行 KL-307 单价（元）32，不含税。	none	current
+absent	none	0	太阳黑子	none	none	none	current
+ocr_text	KL-308.pdf	8	KL-308	none	第8行 KL-308 单价（元）33，不含税。	none	current
+absent	none	0	XQ-999	none	none	none	current
+ocr_text	KL-309.pdf	9	KL-309	none	第9行 KL-309 单价（元）34，不含税。	none	current
+absent	none	0	泳池深度	none	none	none	current
+ocr_text	KL-310.pdf	10	KL-310	none	第10行 KL-310 单价（元）35，不含税。	none	current
+absent	none	0	松鼠寿命	none	none	none	current

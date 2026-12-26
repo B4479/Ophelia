@@ -63,15 +63,6 @@ object LocalLlm {
 
     fun isReady(): Boolean = handle != 0L
 
-    fun loadedModelPath(): String? = loadedPath
-
-    /** 当前模型的对话模板描述，用于设置页展示。 */
-    fun templateInfo(): String = when {
-        !isReady() -> "未加载"
-        chatTemplate.isNotBlank() -> "模型自带模板"
-        else -> "内置 ChatML"
-    }
-
     @Synchronized
     fun load(modelPath: String, threads: Int = 4, nCtx: Int = 4096): Boolean {
         if (handle != 0L && loadedPath == modelPath) return true
@@ -106,23 +97,9 @@ object LocalLlm {
     private const val N_CTX = 4096
     private const val SAFETY = 220
 
-    /** 兜底停止标记（native 侧还有一份，双保险）。 */
-    private val FALLBACK_STOPS = arrayOf(
-        "<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|eot_id|>",
-        "<start_of_turn>", "<end_of_turn>", "</s>", "[gMASK]", "<sop>",
-        "<|user|>", "<|assistant|>", "<|system|>",
-    )
-
-    /** 从模板文本里抠出 `<|xxx|>` / `<xxx>` / `[gMASK]` 形式的标记。 */
     private fun deriveStops(template: String): Array<String> {
-        if (template.isBlank()) return FALLBACK_STOPS
-        val found = LinkedHashSet<String>()
-        Regex("<\\|[^|<>\\s]{1,32}\\|>").findAll(template).forEach { found.add(it.value) }
-        Regex("</?[a-zA-Z_]{2,32}>").findAll(template).forEach { found.add(it.value) }
-        Regex("\\[[a-zA-Z]{2,16}\\]").findAll(template).forEach { found.add(it.value) }
-        // 只保留“结束”或“开头”类标记会太保守，模板里出现的都当停止标记更安全
-        found.addAll(FALLBACK_STOPS)
-        return found.toTypedArray()
+        val known=listOf("<|im_end|>","<|endoftext|>","<|eot_id|>","<|end|>","<end_of_turn>","</s>")
+        return known.filter { template.isBlank() || it in template }.toTypedArray()
     }
 
     /** 去掉正文里残留的模板标记（模型偶尔会吐）。 */
@@ -180,7 +157,7 @@ object LocalLlm {
         if (cancelled()) return Result.failure(java.util.concurrent.CancellationException("已停止生成"))
         val effective = params ?: GenParams(maxTokens = maxTokens, temperature = temperature.toDouble())
         val tokenLimit = effective.maxTokens.coerceIn(1, N_CTX / 2)
-        val file = modelFile ?: LocalModels.file(context, LocalModels.chat(context))
+        val file = modelFile ?: return Result.failure(IllegalStateException("请先选择本地模型"))
         if (!file.isFile) return Result.failure(IllegalStateException("本地对话模型未安装"))
         if (!isReady() || loadedPath != file.absolutePath) {
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
@@ -208,7 +185,7 @@ object LocalLlm {
         val clean = sanitize(out)
         if (clean.isBlank() && !cancelled()) return Result.failure(IllegalStateException("本地模型未能生成回答，请检查模型或缩短输入"))
         val elapsed = System.currentTimeMillis() - t0
-        Log.i("LocalLlm", "generated ${clean.length} chars in ${elapsed}ms")
+        Log.i("LocalLlm","generated ${clean.length} chars in ${elapsed}ms · "+if(cancelled()) "cancelled" else "finished")
         return Result.success(clean)
     }
 }

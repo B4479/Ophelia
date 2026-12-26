@@ -1,6 +1,7 @@
 package io.dsh.localkb
 
 import android.os.Bundle
+import androidx.compose.foundation.verticalScroll
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -58,7 +59,6 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val db = Db(applicationContext)
         AppNetwork.refresh(db)
-        DataBackup.clearAbandonedPreviews(applicationContext)
         // 首启引导状态必须在 UI 组合前落库，否则第一帧读不到标志位、弹窗不出现
         runCatching {
             val hasApi = !db.getSetting("llm_key").isNullOrBlank() || db.listCloudModels().isNotEmpty()
@@ -71,7 +71,7 @@ class MainActivity : ComponentActivity() {
     setContent {
             AppColors.AppTheme {
                 Surface(color = AppColors.bg, modifier = Modifier.fillMaxSize()) {
-                    AppRoot(db)
+                    AppRoot(db,intent?.data?.takeIf { it.scheme=="ophelia" && it.host=="source" }?.pathSegments)
                 }
             }
         }
@@ -79,12 +79,19 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun AppRoot(db: Db) {
+private fun AppRoot(db: Db, link:List<String>?) {
+    var opened by remember { mutableStateOf(link) }
+    opened?.let { parts ->
+        val doc=parts.getOrNull(0)?.toLongOrNull()
+        val page=parts.getOrNull(1)?.toIntOrNull()
+        if(doc!=null && page!=null && doc>0 && page>0) SourceReader(db,doc,page) {opened=null}
+    }
     val context = LocalContext.current
     val tts = remember { AudioHub.tts(context) }
     val amb = remember { AudioHub.ambience(context) }
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
+            DataBackup.clearAbandonedPreviews(context)
             runCatching { db.verifySchema() }
             runCatching { ImportQueue.resumeAll(context, db) }
         }
@@ -124,36 +131,34 @@ private fun AppRoot(db: Db) {
     }
 
     var currentKb by remember { mutableStateOf<Kb?>(null) }
-    var showChat by remember { mutableStateOf(true) }
+    var showChat by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var settingsPage by remember { mutableStateOf("root") }
-    var viewer by remember { mutableStateOf<Pair<Long, Int>?>(null) }
-    val kb = currentKb
+    var activeId by remember { mutableStateOf<Long?>(null) }
+    val kb=currentKb
+    fun start(ids:List<Long>,mode:String) {
+        val compare=mode=="多文档对比"
+        val id=db.createChat(MODE_WORK,mode,null,null,kbs=org.json.JSONArray(ids).toString())
+        db.setSetting("mode_$id",if(mode=="搜原文") mode else "严格资料")
+        if(compare) db.setSetting("compare_$id","1")
+        activeId=id
+        showChat=true
+    }
     when {
-        viewer != null -> PdfViewerScreen(db, viewer!!.first, viewer!!.second) { viewer = null }
-        showSettings -> SettingsScreen(db, tts, onBack = { showSettings = false; settingsPage = "root" }, initialPage = settingsPage)
-        showChat -> ChatScreen(
-            db, tts, amb,
-            onOpenSettings = { page -> settingsPage = page; showSettings = true },
-            onOpenCitation = { docId, page -> viewer = docId to page }
-        ) { showChat = false }
-        kb == null -> HomeScreen(db, tts, onOpenChat = { showChat = true }) { currentKb = it }
-        else -> KbScreen(db, kb, tts, amb) { currentKb = null }
+        showSettings -> SettingsScreen(db,tts,onBack={ showSettings=false;settingsPage="root" },initialPage=settingsPage)
+        showChat -> ChatScreen(db,tts,amb,onOpenSettings={ page -> settingsPage=page;showSettings=true },
+            initialId=activeId) { showChat=false; activeId=null }
+        kb==null -> HomeScreen(db,{ id -> activeId=id;showChat=true },::start,{showSettings=true}) { currentKb=it }
+        else -> ProjectScreen(db,kb,{ mode -> start(listOf(kb.id),mode) }) { currentKb=null }
     }
 }
 
 private data class KbRow(val kb: Kb, val docs: Int, val chunks: Int)
 
-/**
- * 不再有全局音色：知识库页/工作模式用第一个可用声音包兜底；
- * 聊天模式用角色卡绑定的音色（见 ChatScreen.voiceFor）。
- */
-private fun currentVoice(context: android.content.Context, db: Db): TtsVoice? =
-    TtsVoices.list(context).firstOrNull()
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (Kb) -> Unit) {
+private fun HomeScreen(db: Db, onOpenChat: (Long?)->Unit, start:(List<Long>,String)->Unit,
+                       settings:()->Unit, onOpen:(Kb)->Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var rows by remember { mutableStateOf(listOf<KbRow>()) }
     var showCreate by remember { mutableStateOf(false) }
@@ -172,7 +177,25 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
         db.listKbs().map { KbRow(it, db.listDocs(it.id).size, db.chunkCount(it.id)) }
     }
 
-    LaunchedEffect(Unit) { rows = fetchRows() }
+    var recent by remember { mutableStateOf(emptyList<ChatRow>()) }
+    var action by remember { mutableStateOf<String?>(null) }
+    var selected by remember { mutableStateOf(emptySet<Long>()) }
+    var purge by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        rows=fetchRows()
+        recent=withContext(Dispatchers.IO) { db.listChats(MODE_WORK).filter { db.messageCount(it.id)>0 }.take(3) }
+    }
+    action?.let { mode ->
+        AlertDialog(onDismissRequest={action=null},title={ Text("$mode · 选择知识库") },
+            text={ Column(Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())) {
+                rows.forEach { row ->
+                    ToggleLine(row.kb.name,row.kb.id in selected) {
+                        selected=if(it) selected+row.kb.id else selected-row.kb.id
+                    }
+                }
+            } },confirmButton={ TextButton(enabled=selected.isNotEmpty(),onClick={start(selected.toList(),mode)}) { Text("进入") } },
+            dismissButton={TextButton(onClick={action=null}){ Text("取消") }})
+    }
 
     Scaffold(
         containerColor = Bg,
@@ -181,7 +204,8 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
                 title = { Text("Ophelia", fontWeight = FontWeight.SemiBold) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Bg, titleContentColor = AppColors.text),
                 actions = {
-                    IconButton(onClick = onOpenChat) {
+                    IconButton(onClick=settings) { Icon(Icons.Filled.Settings,"设置",tint=AppColors.text) }
+                    IconButton(onClick={onOpenChat(null)}) {
                         Icon(Icons.Filled.Chat, contentDescription = "对话", tint = AppColors.text)
                     }
                 }
@@ -194,12 +218,21 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
         }
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().padding(horizontal = 16.dp)) {
+            Actions { mode ->
+                if(rows.isEmpty()) showCreate=true else if(rows.size==1) start(listOf(rows.first().kb.id),mode)
+                else {selected=emptySet();action=mode}
+            }
             if (rows.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("还没有知识库，点右下角 + 新建一个", color = Muted)
                 }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
+                    if(recent.isNotEmpty()) item { Text("继续任务",color=Muted) }
+                    items(recent) { chat ->
+                        Text("↳ "+chat.title,color=Accent,modifier=Modifier.fillMaxWidth().clickable { onOpenChat(chat.id) }.padding(6.dp))
+                    }
+                    item { Text("知识库 · 长按管理",color=Muted) }
                     items(rows) { row ->
                         Card(
                             colors = CardDefaults.cardColors(containerColor = CardBg),
@@ -243,8 +276,8 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
                         }
                     )
                     ListItem(
-                        headlineContent = { Text("检索参数", color = AppColors.text) },
-                        supportingContent = { Text("TopK：每次检索返回几条片段", color = Muted, fontSize = 12.sp) },
+                        headlineContent = { Text("每库候选数", color = AppColors.text) },
+                        supportingContent = { Text("快速查找与对比模式可分别选择范围", color = Muted, fontSize = 12.sp) },
                         modifier = Modifier.clickable {
                             topkValue = row.kb.topK.toFloat()
                             actionKb = null
@@ -256,7 +289,7 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
                         supportingContent = { Text("删除该知识库及其全部文档", color = Muted, fontSize = 12.sp) },
                         modifier = Modifier.clickable {
                             actionKb = null
-                            deleteKb = row
+                            purge=false;deleteKb = row
                         }
                     )
                 }
@@ -269,7 +302,7 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
     topkKb?.let { row ->
         AlertDialog(
             onDismissRequest = { topkKb = null },
-            title = { Text("检索参数 · ${row.kb.name}") },
+            title = { Text("每库候选数 · ${row.kb.name}") },
             text = {
                 Column {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -298,12 +331,12 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
                         )
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("精确检索", color = Muted, fontSize = 11.sp)
-                        Text("全面检索", color = Muted, fontSize = 11.sp)
+                        Text("较少", color = Muted, fontSize = 11.sp)
+                        Text("较多", color = Muted, fontSize = 11.sp)
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "TopK 越高 → 注入上下文的检索片段越多 → 消耗 token 越多",
+                        "候选经过去重和预算筛选后才会用于回答。",
                         color = AppColors.muted, fontSize = 11.sp
                     )
                 }
@@ -367,10 +400,13 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
             onDismissRequest = { deleteKb = null },
             title = { Text("删除知识库") },
             text = {
+                Column {
+                ToggleLine("同时删除关联任务全文和本库笔记",purge) {purge=it}
                 Text(
-                    "将删除知识库《${row.kb.name}》及其 ${row.docs} 个文档、${row.chunks} 个片段，不可恢复。",
+                    "将删除《${row.kb.name}》及 ${row.docs} 个文档，影响 ${Library.affected(db,row.kb.id).size} 个关联任务。历史引用会标记失效。",
                     color = AppColors.text, fontSize = 14.sp
                 )
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -378,13 +414,8 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
                         withContext(Dispatchers.IO) {
                             // 1) 先取消该库所有后台导入，避免删除后继续写入
                             ImportQueue.cancelAllForKb(context, db, row.kb.id)
-                            // 2) 删私有副本文件
-                            db.listDocs(row.kb.id).forEach { d ->
-                                d.srcPath?.let { runCatching { java.io.File(it).delete() } }
-                            }
-                            // 3) 事务化删库
+                            if(purge) Projects.purge(db,row.kb.id)
                             db.deleteKb(row.kb.id)
-                            Hybrid.invalidate(row.kb.id)
                         }
                         deleteKb = null
                         rows = fetchRows()
@@ -421,407 +452,8 @@ private fun HomeScreen(db: Db, tts: TtsPlayer, onOpenChat: () -> Unit, onOpen: (
 
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
-@Composable
-private fun KbScreen(db: Db, kb: Kb, tts: TtsPlayer, amb: AmbienceEngine, onBack: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var docs by remember { mutableStateOf(listOf<DocItem>()) }
-    var progress by remember { mutableStateOf<String?>(null) }
-    var query by remember { mutableStateOf("") }
-    var hits by remember { mutableStateOf(listOf<Hit>()) }
-    var answer by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var showAmbience by remember { mutableStateOf(false) }
-    var noticeCount by remember { mutableStateOf(0) }
 
-    suspend fun reloadDocs() {
-        docs = withContext(Dispatchers.IO) { db.listDocs(kb.id) }
-    }
-    LaunchedEffect(kb.id) {
-        while (true) {
-            reloadDocs()
-            if (docs.any { it.status == "queued" || it.status == "parsing" || it.status.startsWith("embedding") || it.status == "paused" }) {
-                Hybrid.invalidate(kb.id)
-            }
-            delay(1500)
-        }
-    }
-
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
-            busy = true
-            for (uri in uris) {
-                val displayName = queryName(context, uri)
-                if (!Extract.isSupported(displayName)) {
-                    error = "暂不支持这种格式：$displayName"
-                    continue
-                }
-                runCatching {
-                    withContext(Dispatchers.IO) { ImportQueue.enqueue(context, db, kb.id, uri, displayName) }
-                }.onFailure { error = "加入导入队列失败：${it.message}" }
-            }
-            busy = false
-            Hybrid.invalidate(kb.id)
-            reloadDocs()
-        }
-    }
-
-    val treePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
-        if (tree == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            busy = true
-            val files = withContext(Dispatchers.IO) { listPdfInTree(context, tree) }
-            progress = "目录里找到 ${files.size} 个 PDF，正在加入队列…"
-            var ok = 0
-            for ((uri, name) in files) {
-                val r = runCatching {
-                    withContext(Dispatchers.IO) { ImportQueue.enqueue(context, db, kb.id, uri, name) }
-                }
-                if (r.isSuccess) ok++ else error = "部分文件入队失败：${r.exceptionOrNull()?.message}"
-            }
-            progress = null
-            busy = false
-            Hybrid.invalidate(kb.id)
-            reloadDocs()
-            noticeCount = ok
-        }
-    }
-
-    Scaffold(
-        containerColor = Bg,
-        topBar = {
-            TopAppBar(
-                title = { Text(kb.name, fontWeight = FontWeight.SemiBold) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "返回", tint = AppColors.text) }
-                },
-                actions = {
-                    IconButton(onClick = { if (!busy) treePicker.launch(null) }) {
-                        Icon(Icons.Filled.FolderOpen, "导入整个目录", tint = AppColors.text)
-                    }
-                    IconButton(onClick = { showAmbience = true }) {
-                        Icon(
-                            Icons.Filled.MusicNote, "情境声",
-                            tint = if (amb.playing) Accent else AppColors.text
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Bg, titleContentColor = AppColors.text)
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = { if (!busy) picker.launch(arrayOf("*/*")) },
-                containerColor = Accent
-            ) { Icon(Icons.Filled.Add, "导入 PDF", tint = AppColors.onAccent) }
-        }
-    ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().padding(horizontal = 14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = query, onValueChange = { query = it },
-                    placeholder = { Text("提问或搜索…", color = Muted) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                IconButton(
-                    enabled = !busy,
-                    onClick = {
-                        val q = query.trim()
-                        if (q.isEmpty()) return@IconButton
-                        scope.launch {
-                            busy = true; error = null; answer = null; hits = emptyList()
-                            try {
-                                val emb = withContext(Dispatchers.Default) { EmbedderHolder.get(context).embed(q) }
-                                val found = withContext(Dispatchers.IO) { Hybrid.search(db, kb.id, q, emb, kb.topK) }
-                                if (found.isNotEmpty()) {
-                                    val selection = ModelPrefs.chatSel(db)
-                                    val cfg = Llm.loadConfig(db)
-                                    var included = found
-                                    answer = withContext(Dispatchers.IO) {
-                                        if (ModelPrefs.isCloud(selection)) {
-                                            requireNotNull(cfg) { "所选云端模型无效" }
-                                            Llm.answer(cfg, q, found).getOrThrow()
-                                        } else {
-                                            val model = requireNotNull(ModelPrefs.localModel(selection))
-                                            LocalLlm.chat(context, "只能依据给定资料回答，资料不足时明确说明。引用使用 [1][2]。", emptyList(),
-                                                q, modelFile = Catalog.file(context, model),
-                                                params = GenParamsStore.global(db),
-                                                passages = ContextBuilder.hits(found, 220, 1600, 2),
-                                                onPacked = { included = it.included }).getOrThrow()
-                                        }
-                                    }
-                                    hits = included
-                                }
-                            } catch (t: Throwable) {
-                                error = t.message
-                            } finally {
-                                busy = false
-                            }
-                        }
-                    }
-                ) { Icon(Icons.Filled.Search, "搜索", tint = Accent) }
-            }
-
-            val p = progress
-            if (p != null) {
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(p, color = Accent, fontSize = 12.sp)
-            }
-            tts.status?.let {
-                Spacer(Modifier.height(6.dp))
-                Text(it, color = AppColors.warn, fontSize = 11.sp)
-            }
-            if (noticeCount > 0) {
-                Spacer(Modifier.height(6.dp))
-                Text("已加入导入队列：$noticeCount 个文件", color = AppColors.success, fontSize = 11.sp)
-            }
-            error?.let {
-                Spacer(Modifier.height(8.dp))
-                Text(it, color = AppColors.danger, fontSize = 12.sp)
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
-                answer?.let { a ->
-                    item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = AppColors.cardAlt),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Column(Modifier.padding(12.dp)) {
-                                Text(a, color = AppColors.text, fontSize = 14.sp)
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                    IconButton(onClick = {
-                                        if (tts.speaking) tts.stop()
-                                        else tts.speak(a, currentVoice(context, db))
-                                    }) {
-                                        Icon(
-                                            if (tts.speaking) Icons.Filled.Stop else Icons.Filled.VolumeUp,
-                                            "朗读回答", tint = Accent
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if (hits.isNotEmpty()) {
-                    item { Text("检索到的片段（长按朗读）", color = Muted, fontSize = 12.sp) }
-                    items(hits) { h ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = CardBg),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.combinedClickable(
-                                onClick = {},
-                                onLongClick = { tts.speak(h.text, currentVoice(context, db)) }
-                            )
-                        ) {
-                            Column(Modifier.padding(12.dp)) {
-                                Text(
-                                    "《${h.docName}》第 ${h.page} 页 · ${"%.3f".format(h.score)}",
-                                    color = Accent, fontSize = 11.sp
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(h.text, color = AppColors.text, fontSize = 13.sp)
-                            }
-                        }
-                    }
-                } else if (docs.isNotEmpty()) {
-                    item { Text("文档", color = Muted, fontSize = 12.sp) }
-                    items(docs) { d ->
-                        Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(12.dp)) {
-                            Column(Modifier.padding(12.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(d.name, color = AppColors.text, fontSize = 14.sp)
-                                        val kindLabel = when (d.kind) {
-                                            "pdf" -> "PDF"; "epub" -> "EPUB"; "docx" -> "DOCX"
-                                            "pptx" -> "PPTX"; "xlsx" -> "XLSX"; "rtf" -> "RTF"
-                                            "image" -> "图片OCR"; "csv" -> "CSV"; else -> "文本"
-                                        }
-                                        val statusText = when {
-                                            d.status == "ready" -> "$kindLabel · ${d.pages} " + (if (d.kind == "pdf") "页" else "段") + " · ${d.chars} 字"
-                                            d.status == "empty" -> "没有可提取的文字（可能是扫描件）"
-                                            d.status == "failed" -> "导入失败"
-                                            d.status == "paused" -> "已暂停 ${d.pagesDone}/${d.pages} 页，会自动续传"
-                                            d.pages > 0 -> "导入中 ${d.pagesDone}/${d.pages} 页"
-                                            else -> "排队中…"
-                                        }
-                                        Text(
-                                            statusText,
-                                            color = if (d.status == "ready") Muted else AppColors.warn,
-                                            fontSize = 11.sp
-                                        )
-                                    }
-                                    if (d.status == "failed" && d.srcPath != null) {
-                                        IconButton(onClick = {
-                                            scope.launch {
-                                                withContext(Dispatchers.IO) { ImportQueue.retry(context, db, d) }
-                                                error = null
-                                                Hybrid.invalidate(kb.id)
-                                                reloadDocs()
-                                            }
-                                        }) { Icon(Icons.Filled.Refresh, "重试导入", tint = Accent) }
-                                    }
-                                    IconButton(onClick = {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) { ImportQueue.deleteDoc(context, db, d) }
-                                            Hybrid.invalidate(kb.id)
-                                            reloadDocs()
-                                        }
-                                    }) { Icon(Icons.Filled.Delete, "删除", tint = Muted) }
-                                }
-                                if (d.status != "ready" && d.status != "empty" && d.status != "failed") {
-                                    Spacer(Modifier.height(6.dp))
-                                    if (d.pages > 0) {
-                                        LinearProgressIndicator(
-                                            progress = (d.pagesDone.toFloat() / d.pages).coerceIn(0f, 1f),
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                    } else {
-                                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    item {
-                        Text(
-                            "点右下角 + 导入 PDF。导入后会本地分块、用 bge-small-zh 向量化，全部在手机上完成。",
-                            color = Muted, fontSize = 13.sp
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    if (showAmbience) AmbienceDialog(db, amb) { showAmbience = false }
-}
-
-@Composable
-private fun AmbienceDialog(db: Db, amb: AmbienceEngine, onClose: () -> Unit) {
-    val context = LocalContext.current
-    var scenes by remember { mutableStateOf(AmbienceStore.scan(context)) }
-    var enabled by remember { mutableStateOf(amb.playing) }
-    var volume by remember { mutableStateOf(amb.volume) }
-    var sceneName by remember { mutableStateOf(amb.current?.name ?: db.getSetting("ambience_scene")) }
-
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = { Text("情境声") },
-        text = {
-            Column(Modifier.heightIn(max = 420.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("播放情境声", color = AppColors.text, modifier = Modifier.weight(1f))
-                    Switch(checked = enabled, onCheckedChange = { on ->
-                        enabled = on
-                        db.setSetting("ambience_on", if (on) "1" else "0")
-                        if (on) {
-                            val sc = scenes.firstOrNull { it.name == sceneName } ?: scenes.firstOrNull()
-                            if (sc != null) {
-                                sceneName = sc.name
-                                db.setSetting("ambience_scene", sc.name)
-                                amb.setScene(sc, true)
-                            }
-                        } else {
-                            amb.stop()
-                        }
-                    })
-                }
-
-                if (scenes.isEmpty()) {
-                    Text(
-                        """还没有情境声素材
-把音频放到：
-/sdcard/Android/media/io.dsh.localkb/ambience/<场景名>/
-支持 ogg / mp3 / wav / m4a。""",
-                        color = Muted, fontSize = 12.sp
-                    )
-                } else {
-                    Spacer(Modifier.height(6.dp))
-                    LazyColumn(Modifier.heightIn(max = 240.dp)) {
-                        items(scenes) { sc ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                RadioButton(selected = sceneName == sc.name, onClick = {
-                                    sceneName = sc.name
-                                    db.setSetting("ambience_scene", sc.name)
-                                    if (enabled) amb.setScene(sc, true)
-                                })
-                                Text(sc.name, color = AppColors.text, modifier = Modifier.weight(1f))
-                                Text("${sc.tracks.size} 段", color = Muted, fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Text("音量 ${(volume * 100).toInt()}%", color = Accent, fontSize = 12.sp)
-                Slider(
-                    value = volume,
-                    onValueChange = {
-                        volume = it
-                        amb.setVolume(it)
-                        db.setSetting("ambience_volume", it.toString())
-                    },
-                    valueRange = 0f..1f
-                )
-                Text("说话时会自动压低到 28%，说完恢复。", color = Muted, fontSize = 11.sp)
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { scenes = AmbienceStore.scan(context) }) { Text("重新扫描") }
-                    OutlinedButton(onClick = { amb.stop(); enabled = false; db.setSetting("ambience_on", "0") }) {
-                        Text("停止")
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onClose) { Text("关闭") } }
-    )
-}
-
-private fun listPdfInTree(
-    context: android.content.Context,
-    tree: android.net.Uri,
-): List<Pair<android.net.Uri, String>> {
-    val out = ArrayList<Pair<android.net.Uri, String>>()
-    runCatching {
-        val resolver = context.contentResolver
-        val rootId = android.provider.DocumentsContract.getTreeDocumentId(tree)
-        val children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootId)
-        resolver.query(
-            children,
-            arrayOf(
-                android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
-            ),
-            null, null, null
-        )?.use { c ->
-            while (c.moveToNext()) {
-                val id = c.getString(0) ?: continue
-                val name = c.getString(1) ?: "未命名.pdf"
-                val mime = c.getString(2).orEmpty()
-                if (Extract.isSupported(name)) {
-                    out.add(
-                        android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id) to name
-                    )
-                }
-            }
-        }
-    }
-    return out
-}
-
-private fun queryName(context: android.content.Context, uri: android.net.Uri): String {
+internal fun queryName(context: android.content.Context, uri: android.net.Uri): String {
     var name = "文档.pdf"
     runCatching {
         context.contentResolver.query(uri, null, null, null, null)?.use { c ->

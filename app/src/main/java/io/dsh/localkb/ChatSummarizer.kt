@@ -15,13 +15,14 @@ object ChatSummarizer {
 
     private fun summarize(context: Context, db: Db, chat: ChatRow, provider: String,
         cfg: Llm.Config?, localFile: File?, minimum: Int): String? {
+        if(chat.mode=="work" || (provider=="cloud" && (cfg==null || cfg.apiKey.isBlank()))) return null
         val revision = db.chatRevision(chat.id) ?: return null
         val end = db.messages(chat.id, 1).lastOrNull()?.id ?: return null
         val ids = db.historyIdsTo(chat.id, end)
         val latest = db.latestSummary(chat.id, ids.toHashSet())
         val next = ids.dropLast(KEEP_RECENT).asSequence().filter { it > (latest?.coveredTo ?: 0L) }.take(16).toList()
         if (next.size < minimum) return null
-        val chunk = db.messagesByIds(chat.id, next).filter { it.role == "user" || it.role == "assistant" }
+        val chunk=db.messagesByIds(chat.id,next).filter { it.state=="complete" && (it.role=="user" || it.role=="assistant") }
         if (chunk.size < minimum) return null
         val previous = latest?.text?.let { "【已有摘要】\n$it\n\n" }.orEmpty()
         val perMessage = if (provider == "local") (2200 / chunk.size) else 1200

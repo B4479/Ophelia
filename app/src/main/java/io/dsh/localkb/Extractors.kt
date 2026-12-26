@@ -37,10 +37,7 @@ object Extract {
         }
     }
 
-    fun isSupported(name: String): Boolean {
-        val k = kindOf(name)
-        return k != "unknown" && k != "pdf" || k == "pdf"
-    }
+    fun isSupported(name: String) = kindOf(name) != "unknown"
 
     fun extract(context: Context, file: File, kind: String): List<Pair<Int, String>> {
         require(kind == "pdf" || file.length() <= 64L * 1024 * 1024) { "该格式单文件不能超过 64 MiB" }
@@ -60,9 +57,18 @@ object Extract {
     /** 页级回调：PDF 只处理未提交页，文字层不足的页面单独 OCR。 */
     fun forEachPage(
         context: Context, file: File, kind: String, fromPage: Int = 1,
-        cancelled: () -> Boolean = { false }, onPage: (Int, Int, String) -> Unit,
+        cancelled: () -> Boolean = { false }, forceOcr: Int = 0, method: (String)->Unit = {},
+        reuse: (Int)->Pair<String,String>? = {null},
+        onPage: (Int, Int, String) -> Unit,
     ) {
+        if (kind=="text" || kind=="csv") {
+            streamText(file,kind,cancelled) { index,body ->
+                if (index>=fromPage) onPage(index,index,body)
+            }
+            return
+        }
         if (kind != "pdf") {
+            if(kind=="image") method("OCR · 请复核")
             val pages = extract(context, file, kind)
             val total = pages.maxOfOrNull { it.first } ?: 0
             for ((page, text) in pages) {
@@ -80,10 +86,23 @@ object Extract {
                 PdfRenderer(pfd).use { renderer ->
                     for (pageNo in fromPage.coerceAtLeast(1)..document.numberOfPages) {
                         if (cancelled()) throw kotlinx.coroutines.CancellationException()
+                        val cached=if(forceOcr>0 && pageNo!=forceOcr) reuse(pageNo) else null
+                        if(cached!=null) {
+                            method(cached.second)
+                            onPage(document.numberOfPages,pageNo,cached.first)
+                            continue
+                        }
                         stripper.startPage = pageNo
                         stripper.endPage = pageNo
                         var text = stripper.getText(document)
-                        if (text.count { it.isLetterOrDigit() } < 20) {
+                        val sparse = text.count { it.isLetterOrDigit() } < 90
+                        val mixed = !sparse && runCatching {
+                            val resources=document.getPage(pageNo-1).resources
+                            resources.xObjectNames.any { resources.isImageXObject(it) }
+                        }.getOrDefault(false)
+                        method("PDF 文字层")
+                        if(mixed) method("图文混排 · 请复核")
+                        if (sparse || forceOcr==pageNo) {
                             renderer.openPage(pageNo - 1).use { page ->
                                 val width = 1400
                                 val height = (width * page.height.toDouble() / page.width).toInt().coerceIn(1, 8000)
@@ -92,7 +111,13 @@ object Extract {
                                     bitmap.eraseColor(android.graphics.Color.WHITE)
                                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                                     val recognized = ocrBitmap(bitmap)
-                                    if (recognized.isNotBlank()) text = recognized
+                                    val existing = text.lines().map { it.filterNot(Char::isWhitespace) }
+                                    val additions = recognized.lines().filter { line ->
+                                        val key = line.filterNot(Char::isWhitespace)
+                                        key.isNotEmpty() && existing.none { key in it }
+                                    }
+                                    text = (listOf(text)+additions).joinToString("\n").trim()
+                                    method(if(recognized.isBlank()) "文字稀少 · 需复核" else "文字层 + OCR · 请复核")
                                 } finally { bitmap.recycle() }
                             }
                         }
@@ -137,21 +162,69 @@ object Extract {
 
     private fun text(file: File): List<Pair<Int, String>> = blocks(decode(file.readBytes()))
 
-    private fun csv(file: File): List<Pair<Int, String>> {
-        val lines = decode(file.readBytes()).split('\n')
-        val out = ArrayList<Pair<Int, String>>()
-        val header = lines.firstOrNull().orEmpty()
-        var idx = 1
-        val sb = StringBuilder(header).append('\n')
-        for (i in 1 until lines.size) {
-            sb.append(lines[i]).append('\n')
-            if (sb.length > 1800) {
-                out.add(idx++ to sb.toString())
-                sb.setLength(0)
-            }
+    private fun csv(file: File) = buildList { streamText(file,"csv",{false}) { i,t -> add(i to t) } }
+
+    internal fun streamText(file: File,kind: String,cancelled: ()->Boolean, emit:(Int,String)->Unit) {
+        val probe = file.inputStream().use { input -> ByteArray(8192).let { it.copyOf(input.read(it).coerceAtLeast(0)) } }
+        val encoding = when {
+            probe.take(2)==listOf((-1).toByte(),(-2).toByte()) || probe.take(2)==listOf((-2).toByte(),(-1).toByte()) -> Charsets.UTF_16
+            '\uFFFD' in String(probe,Charsets.UTF_8).dropLast(1) -> charset("GB18030")
+            else -> Charsets.UTF_8
         }
-        if (sb.isNotBlank()) out.add(idx to sb.toString())
-        return out
+        val table = kind=="csv"
+        val delimiter = if(file.extension.lowercase()=="tsv") '\t' else ','
+        file.bufferedReader(encoding).use { reader ->
+            var header=""
+            var heading=""
+            var page=0
+            var row=0
+            var quoted=false
+            val line=StringBuilder()
+            val body=StringBuilder()
+            fun flush() {
+                if (body.isNotBlank()) {
+                    val prefix = if(table) "【表格】$header\n" else heading
+                    emit(++page,prefix+body.toString().trimEnd())
+                }
+                body.clear()
+            }
+            fun addRow() {
+                val t=line.toString().removePrefix("\uFEFF")
+                line.clear()
+                if (table) {
+                    row++
+                    if(row==1) { header=t; return }
+                    if(body.length+header.length+t.length>400) flush()
+                    body.append("行$row\t").append(t).append('\n')
+                } else {
+                    if(t.startsWith("#")) {
+                        flush()
+                        heading=t.take(200)+"\n"
+                        return
+                    }
+                    if(body.length+t.length>1800) flush()
+                    body.append(t).append('\n')
+                }
+            }
+            while (true) {
+                if(cancelled()) throw kotlinx.coroutines.CancellationException()
+                val ch=reader.read()
+                if(ch==-1) break
+                val c=ch.toChar()
+                if(c=='\r') continue
+                if(table && c=='"') quoted=!quoted
+                if(c=='\n' && !quoted) addRow() else {
+                    line.append(c)
+                    if(!table && line.length>=1800) addRow()
+                    require(line.length<=120000) { "单行过长，无法可靠处理 $delimiter 分隔的记录" }
+                }
+            }
+            require(!quoted) { "CSV 引号未闭合" }
+            if(line.isNotEmpty()) addRow()
+            if(table && row==1) emit(1,header)
+            else if(heading.isNotEmpty() && body.isBlank()) emit(++page,heading)
+            else flush()
+        }
     }
 
     // ---------------- 压缩包/办公 ----------------
@@ -180,14 +253,12 @@ object Extract {
 
     private fun pptx(file: File): List<Pair<Int, String>> {
         ZipFile(file).use { zip ->
-            val slides = zip.entries().toList()
-                .filter { it.name.matches(Regex("ppt/slides/slide\\d+\\.xml")) }
-                .sortedBy { Regex("\\d+").find(it.name)?.value?.toIntOrNull() ?: 0 }
+            val slides = DocumentFormats.slides(zip)
             val out = ArrayList<Pair<Int, String>>()
             slides.forEachIndexed { i, e ->
                 val xml = BoundedZip.read(zip, e).toString(Charsets.UTF_8)
                 val t = stripXml(xml)
-                if (t.isNotBlank()) out.add((i + 1) to t)
+                out.add((i + 1) to t)
             }
             return out
         }

@@ -50,11 +50,29 @@ object DocumentFormats {
         return parts.joinToString("/")
     }
 
+    fun slides(zip: ZipFile): List<java.util.zip.ZipEntry> {
+        val root = "ppt/presentation.xml"
+        val rels = xml(zip,"ppt/_rels/presentation.xml.rels").nodes("Relationship")
+            .filter { it.getAttribute("TargetMode")!="External" }
+            .associate { it.getAttribute("Id") to it.getAttribute("Target") }
+        return xml(zip,root).nodes("sldId").map {
+            val id=it.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships","id")
+                .ifBlank { it.getAttribute("r:id") }
+            requireNotNull(zip.getEntry(resolve(root,requireNotNull(rels[id])))) { "幻灯片关系缺失" }
+        }
+    }
+
     fun xlsx(file: File): List<Pair<Int, String>> = ZipFile(file).use { zip ->
         val shared = if (zip.getEntry("xl/sharedStrings.xml") != null)
             xml(zip, "xl/sharedStrings.xml").nodes("si").map { si -> si.nodes("t").joinToString("") { it.textContent } }
             else emptyList()
         val workbook = xml(zip, "xl/workbook.xml")
+        val styles = if(zip.getEntry("xl/styles.xml")==null) emptyList() else
+            xml(zip,"xl/styles.xml").nodes("cellXfs").firstOrNull()?.nodes("xf").orEmpty().map {
+                it.getAttribute("numFmtId").toIntOrNull()
+            }
+        val epoch = if(workbook.nodes("workbookPr").firstOrNull()?.getAttribute("date1904") in listOf("1","true"))
+            java.time.LocalDate.of(1904,1,1) else java.time.LocalDate.of(1899,12,30)
         val relations = xml(zip, "xl/_rels/workbook.xml.rels").nodes("Relationship")
             .filter { it.getAttribute("TargetMode") != "External" }
             .associate { it.getAttribute("Id") to resolve("xl/workbook.xml", it.getAttribute("Target")) }
@@ -71,17 +89,21 @@ object DocumentFormats {
                         "s" -> shared.getOrNull(raw.toIntOrNull() ?: -1) ?: error("共享字符串索引无效：$raw")
                         "inlineStr" -> cell.nodes("t").joinToString("") { it.textContent }
                         "b" -> if (raw == "1") "TRUE" else "FALSE"
-                        else -> raw
+                        else -> when(styles.getOrNull(cell.getAttribute("s").toIntOrNull() ?: -1)) {
+                            9,10 -> raw.toBigDecimalOrNull()?.movePointRight(2)?.stripTrailingZeros()?.toPlainString()?.plus("%") ?: raw
+                            14,15,16,17,22 -> raw.toDoubleOrNull()?.let { "${epoch.plusDays(it.toLong())}（日期值 $raw）" } ?: raw
+                            else -> raw
+                        }
                     }
                     val formula = cell.nodes("f").firstOrNull()?.textContent
                     val shown = if (formula != null) "$value（公式缓存；=$formula）" else value
                     if (shown.isBlank()) null else cell.getAttribute("r") + "=" + shown
                 }.joinToString("\t")
             }.filter { it.isNotBlank() }
-            val heading = "【工作表：$name】\n"
+            val heading = "【工作表：$name】\n列名候选 "+rows.firstOrNull().orEmpty()+"\n"
             var chunk = StringBuilder(heading)
             for (row in rows) {
-                if (chunk.length + row.length > 1800 && chunk.length > heading.length) {
+                if (chunk.length + row.length > 440 && chunk.length > heading.length) {
                     out.add((out.size + 1) to chunk.toString())
                     chunk = StringBuilder(heading)
                 }

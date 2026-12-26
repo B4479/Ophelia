@@ -73,6 +73,8 @@ data class MessageRow(
     val citations: String? = null,
     val attachments: String? = null,
     val detached: Boolean = false,
+    val scopeKey: String = "",
+    val state: String = "complete",
 )
 
 data class DebugLogRow(
@@ -122,6 +124,14 @@ data class Hit(
     val text: String,
     val score: Float,
     val dense: Float = 0f,
+    val chunkId: Long = 0,
+    val kbId: Long = 0,
+    val location: String = "",
+    val position: Int = 0,
+    val keyword: Boolean = false,
+    val version: String = "",
+    val kbName: String = "",
+    val signal: Int = 0,
 )
 
 data class TurnMemory(
@@ -158,7 +168,7 @@ private fun floatsToBytes(a: FloatArray): ByteArray {
     return bb.array()
 }
 
-private fun bytesToFloats(b: ByteArray): FloatArray {
+internal fun bytesToFloats(b: ByteArray): FloatArray {
     val bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
     val out = FloatArray(b.size / 4)
     for (i in out.indices) out[i] = bb.float
@@ -169,12 +179,12 @@ const val MODE_ALWAYS = "always"
 const val MODE_KEYWORD = "keyword"
 const val MODE_VECTOR = "vector"
 
-class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 21) {
+class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 22) {
 
-    private val base = context.applicationContext.filesDir
+    internal val base = context.applicationContext.filesDir
     private val attachmentRoot = java.io.File(base, "attachments").canonicalFile
 
-    private fun <T> transaction(block: (SQLiteDatabase) -> T): T {
+    internal fun <T> transaction(block: (SQLiteDatabase) -> T): T {
         val database = writableDatabase
         database.beginTransaction()
         try {
@@ -364,6 +374,10 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_memory_chat ON turn_memory(chat_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chunk_doc_page ON chunk(doc_id,page)")
         db.execSQL("INSERT OR IGNORE INTO chat_lore(chat_id,book_id) SELECT id,lorebook_id FROM chat WHERE lorebook_id IS NOT NULL")
+        ensureColumn(db, "message", "scope_key", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(db, "message", "state", "TEXT NOT NULL DEFAULT 'complete'")
+        ensureColumn(db, "chunk", "position", "INTEGER NOT NULL DEFAULT 0")
+        Library.create(db)
         ensureColumn(db, "message", "detached", "INTEGER NOT NULL DEFAULT 0")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_parent ON message(chat_id,parent_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_turn_message ON turn_memory(chat_id,message_id)")
@@ -395,6 +409,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // SQLiteOpenHelper 在升级事务中执行；补列按依赖顺序运行，异常会回滚。
         ensureCurrentSchema(db)
+        if (oldVersion < 22) Library.upgradeLegacy(db)
         if (oldVersion < 21) {
             db.execSQL("UPDATE debug_log SET detail=NULL")
             db.execSQL("""UPDATE message SET detached=1 WHERE role='assistant' AND NOT EXISTS(
@@ -429,24 +444,6 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             )
         }
         return null
-    }
-
-    fun setDocPages(docId: Long, pages: Int) {
-        val cv = ContentValues().apply { put("pages", pages) }
-        writableDatabase.update("doc", cv, "id=?", arrayOf(docId.toString()))
-    }
-
-    fun updateProgress(docId: Long, pagesDone: Int, chars: Int, status: String) {
-        val cv = ContentValues().apply {
-            put("pages_done", pagesDone)
-            put("chars", chars)
-            put("status", status)
-        }
-        writableDatabase.update("doc", cv, "id=?", arrayOf(docId.toString()))
-    }
-
-    fun deleteChunksFrom(docId: Long, page: Int) {
-        writableDatabase.delete("chunk", "doc_id=? AND page>=?", arrayOf(docId.toString(), page.toString()))
     }
 
     fun pendingDocs(): List<DocItem> {
@@ -487,10 +484,10 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             put("mode", mode)
             put("title", title)
             put("character_id", characterId)
-            put("kb_id", kbId)
+            putNull("kb_id")
             put("created_at", now)
             put("updated_at", now)
-            put("kbs", kbs ?: kbId?.let { "[$it]" })
+            put("kbs", kbs ?: kbId?.let { "[$it]" } ?: "[]")
             put("assistant_name", assistantName)
             put("assistant_note", assistantNote)
             put("assistant_prompt", assistantPrompt)
@@ -532,9 +529,16 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         writableDatabase.update("chat", cv, "id=?", arrayOf(id.toString()))
     }
 
-    fun updateChatKbs(id: Long, kbsJson: String?) {
-        val cv = ContentValues().apply { put("kbs", kbsJson) }
-        writableDatabase.update("chat", cv, "id=?", arrayOf(id.toString()))
+    fun updateChatKbs(id: Long, kbsJson: String?) = transaction { db ->
+        val ids = Library.ids(kbsJson)
+        val cv = ContentValues().apply {
+            put("kbs", org.json.JSONArray(ids).toString())
+            putNull("kb_id")
+        }
+        db.update("chat", cv, "id=?", arrayOf(id.toString()))
+        db.execSQL("UPDATE chat SET revision=revision+1 WHERE id=?", arrayOf(id))
+        setSetting("scope_epoch_$id", java.util.UUID.randomUUID().toString())
+        setSetting("documents_$id", "*")
     }
 
     // ---------- 世界书 ----------
@@ -589,18 +593,6 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             }
         }
         return out
-    }
-
-    /** 最近 n 条消息拼成一段文本（世界书扫描范围用）。 */
-    fun recentMessagesText(chatId: Long, n: Int): String {
-        if (n <= 0) return ""
-        val parts = ArrayList<String>()
-        readableDatabase.rawQuery(
-            "SELECT content FROM message WHERE chat_id=? AND deleted=0 AND role IN ('user','assistant') ORDER BY id DESC LIMIT ?",
-            arrayOf(chatId.toString(), n.toString())
-        ).use { c -> while (c.moveToNext()) parts.add(c.getString(0)) }
-        parts.reverse()
-        return parts.joinToString("\n")
     }
 
     fun recentMessageIds(chatId: Long, n: Int): Set<Long> {
@@ -783,17 +775,6 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         }
     }
 
-    fun setChatLorebook(chatId: Long, lorebookId: Long?) {
-        runCatching {
-            writableDatabase.delete("chat_lore", "chat_id=?", arrayOf(chatId.toString()))
-            if (lorebookId != null) {
-                writableDatabase.execSQL("INSERT OR IGNORE INTO chat_lore(chat_id, book_id) VALUES($chatId, $lorebookId)")
-            }
-        }
-        val cv = ContentValues().apply { put("lorebook_id", lorebookId) }
-        writableDatabase.update("chat", cv, "id=?", arrayOf(chatId.toString()))
-    }
-
     fun listChats(mode: String): List<ChatRow> {
         val out = ArrayList<ChatRow>()
         readableDatabase.rawQuery(
@@ -857,14 +838,6 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         writableDatabase.update("chat", cv, "id=?", arrayOf(id.toString()))
     }
 
-    fun deleteEmptyChats() {
-        runCatching {
-            writableDatabase.execSQL(
-                "DELETE FROM chat WHERE NOT EXISTS(SELECT 1 FROM message m WHERE m.chat_id=chat.id)"
-            )
-        }
-    }
-
     fun messageCount(chatId: Long): Int {
         readableDatabase.rawQuery(
             "SELECT COUNT(*) FROM message WHERE chat_id=? AND deleted=0",
@@ -882,10 +855,15 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             database.delete("chat_lore", "chat_id=?", arrayOf(id.toString()))
             database.delete("turn_memory", "chat_id=?", arrayOf(id.toString()))
             database.delete("setting", "k=?", arrayOf("gen_chat_$id"))
+            for (key in listOf("scope_epoch_", "documents_", "mode_", "local_task_", "carry_", "pins_", "exclude_", "compare_"))
+                database.delete("setting", "k=?", arrayOf(key + id))
+            database.delete("setting","k=?",arrayOf("draft_$id"))
             database.delete("chat", "id=?", arrayOf(id.toString()))
+            database.execSQL("DELETE FROM setting WHERE k GLOB 'source_scope_*' AND NOT EXISTS (SELECT 1 FROM message WHERE 'source_scope_'||scope_key=setting.k)")
             rows
         }
         cleanDeletedAttachments(deleted)
+        Library.cleanMedia(this)
     }
 
     fun addMessage(
@@ -896,6 +874,8 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         model: String? = null,
         citations: String? = null,
         attachments: String? = null,
+        scopeKey: String = "",
+        state: String = "complete",
     ): Long {
         val cv = ContentValues().apply {
             put("chat_id", chatId)
@@ -906,6 +886,8 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             put("model", model)
             put("citations", citations)
             put("attachments", attachments)
+            put("scope_key", scopeKey)
+            put("state", state)
         }
         val id = writableDatabase.insertOrThrow("message", null, cv)
         touchChat(chatId)
@@ -917,11 +899,12 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         val cv = ContentValues().apply {
             put("content", content)
             put("edited", 1)
+            putNull("citations")
         }
         writableDatabase.update("message", cv, "id=?", arrayOf(id.toString()))
     }
 
-    private val messageFields = "id,chat_id,role,content,created_at,parent_id,model,edited,citations,attachments,detached"
+    private val messageFields = "id,chat_id,role,content,created_at,parent_id,model,edited,citations,attachments,detached,scope_key,state"
 
     private fun queryMessages(sql: String, vararg args: Any): List<MessageRow> =
         readableDatabase.rawQuery(sql, args.map { it.toString() }.toTypedArray()).use { c ->
@@ -929,7 +912,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
                 while (c.moveToNext()) add(MessageRow(
                     c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getLong(4),
                     if (c.isNull(5)) null else c.getLong(5), c.getString(6), c.getInt(7) == 1,
-                    c.getString(8), c.getString(9), c.getInt(10) == 1
+                    c.getString(8), c.getString(9), c.getInt(10) == 1, c.getString(11), c.getString(12)
                 ))
             }
         }
@@ -980,7 +963,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     }
 
     private fun attachmentRows(chatId: Long) = queryMessages(
-        "SELECT id,chat_id,role,'',created_at,NULL,NULL,0,NULL,attachments,0 FROM message " +
+        "SELECT id,chat_id,role,'',created_at,NULL,NULL,0,NULL,attachments,0,'','complete' FROM message " +
             "WHERE chat_id=? AND attachments IS NOT NULL", chatId)
 
     private fun cleanDeletedAttachments(rows: List<MessageRow>) {
@@ -1003,6 +986,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         preview: Boolean = false, only: Set<java.io.File>? = null,
         before: Long = System.currentTimeMillis() - 86_400_000L
     ): Pair<Int, Long> = transaction { database ->
+        if(DataBackup.busy && !preview) return@transaction 0 to 0L
         val live = HashSet<java.io.File>()
         database.rawQuery("SELECT attachments FROM message WHERE attachments IS NOT NULL", null).use { cursor ->
             while (cursor.moveToNext()) live.addAll(attachmentFiles(cursor.getString(0)))
@@ -1093,12 +1077,12 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
                 put("mode", from.mode)
                 put("title", "↳ " + from.title)
                 put("character_id", from.characterId)
-                put("kb_id", from.kbId)
+                putNull("kb_id")
                 put("created_at", now)
                 put("updated_at", now)
                 put("origin_chat_id", from.id)
                 put("branch_from_message_id", uptoMessageId)
-                put("kbs", from.kbs ?: from.kbId?.let { "[$it]" })
+                put("kbs", from.kbs ?: "[]")
                 put("assistant_name", from.assistantName)
                 put("assistant_note", from.assistantNote)
                 put("assistant_prompt", from.assistantPrompt)
@@ -1113,6 +1097,9 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             setChatLorebooks(newChatId, chatLoreIds(from.id))
             getSetting("gen_chat_${from.id}")?.let { setSetting("gen_chat_$newChatId", it) }
 
+            for (key in listOf("scope_epoch_", "documents_", "mode_", "local_task_", "carry_", "pins_", "exclude_", "compare_")) {
+                getSetting(key + from.id)?.let { setSetting(key + newChatId, it) }
+            }
             val rows = historyTo(from.id, uptoMessageId)
             val idMap = HashMap<Long, Long>()
             for (m in rows) {
@@ -1128,6 +1115,8 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
                     put("citations", m.citations)
                     put("attachments", m.attachments)
                     put("detached", if (m.detached) 1 else 0)
+                    put("scope_key", m.scopeKey)
+                    put("state", m.state)
                 }
                 idMap[m.id] = db.insertOrThrow("message", null, mcv)
             }
@@ -1170,15 +1159,6 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         return out
     }
 
-    fun updateCharacter(id: Long, name: String, cardJson: String, voiceId: String?) {
-        val cv = ContentValues().apply {
-            put("name", name)
-            put("card_json", cardJson)
-            put("voice_id", voiceId)
-        }
-        writableDatabase.update("character", cv, "id=?", arrayOf(id.toString()))
-    }
-
     fun updateCharacterFull(id: Long, name: String, cardJson: String, voiceId: String?, avatar: String?) {
         val cv = ContentValues().apply {
             put("name", name)
@@ -1186,11 +1166,6 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             put("voice_id", voiceId)
             put("avatar", avatar)
         }
-        writableDatabase.update("character", cv, "id=?", arrayOf(id.toString()))
-    }
-
-    fun updateCharacterVoice(id: Long, voiceId: String?) {
-        val cv = ContentValues().apply { put("voice_id", voiceId) }
         writableDatabase.update("character", cv, "id=?", arrayOf(id.toString()))
     }
 
@@ -1239,13 +1214,14 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             db.delete("chunk", "kb_id=?", arrayOf(id.toString()))
             db.delete("doc", "kb_id=?", arrayOf(id.toString()))
             db.delete("kb", "id=?", arrayOf(id.toString()))
+            db.delete("setting","k=?", arrayOf("private_$id"))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        Library.finishDeletion(this, id)
     }
 
-    /** 某附件路径是否仍被其它未删除消息引用（分支共享文件时避免误删）。 */
     fun listDocs(kbId: Long): List<DocItem> {
         val out = ArrayList<DocItem>()
         readableDatabase.rawQuery(
@@ -1275,27 +1251,18 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         return writableDatabase.insert("doc", null, cv)
     }
 
-    fun updateDoc(id: Long, pages: Int, chars: Int, status: String) {
-        val cv = ContentValues().apply {
-            put("pages", pages)
-            put("chars", chars)
-            put("status", status)
-        }
-        writableDatabase.update("doc", cv, "id=?", arrayOf(id.toString()))
-    }
-
     fun setDocStatus(id: Long, status: String) {
         val cv = ContentValues().apply { put("status", status) }
         writableDatabase.update("doc", cv, "id=?", arrayOf(id.toString()))
     }
 
-    fun deleteDocRow(id: Long) {
-        runCatching { writableDatabase.delete("doc", "id=?", arrayOf(id.toString())) }
-    }
-
     fun deleteDoc(id: Long) {
-        writableDatabase.delete("chunk", "doc_id=?", arrayOf(id.toString()))
-        writableDatabase.delete("doc", "id=?", arrayOf(id.toString()))
+        val row = docById(id) ?: return
+        transaction { sql ->
+            sql.delete("chunk", "doc_id=?", arrayOf(id.toString()))
+            sql.delete("doc", "id=?", arrayOf(id.toString()))
+        }
+        Library.finishDeletion(this, row.kbId)
     }
 
     fun listCloudModels(type: String? = null): List<CloudModel> {
@@ -1337,7 +1304,16 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     }
 
     fun deleteCloudModel(id: Long) {
-        writableDatabase.delete("cloud_model", "id=?", arrayOf(id.toString()))
+        transaction { sql ->
+            sql.delete("cloud_model","id=?",arrayOf(id.toString()))
+            for(key in listOf(ModelPrefs.KEY_CHAT,ModelPrefs.KEY_VISION)) {
+                if(getSetting(key)=="cloud:$id") {
+                    val fallback=if(key==ModelPrefs.KEY_CHAT) ModelPrefs.DEFAULT_CHAT else ModelPrefs.DEFAULT_VISION
+                    setSetting(key,getSetting(key+"_local") ?: fallback)
+                }
+            }
+            ModelPrefs.syncLegacy(this,ModelPrefs.chatSel(this),ModelPrefs.visionSel(this))
+        }
     }
 
     fun listSources(): List<ModelSource> {
@@ -1371,41 +1347,51 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
 
     fun resetImport(docId: Long) = transaction { database ->
         database.delete("chunk", "doc_id=?", arrayOf(docId.toString()))
+        database.delete("source_unit","doc_id=?",arrayOf(docId.toString()))
         database.execSQL("UPDATE doc SET pages_done=0,chars=0,status='queued',import_generation=import_generation+1 WHERE id=?", arrayOf(docId))
     }
 
-    fun importStatus(docId: Long, generation: Long, status: String) {
+    fun importStatus(docId: Long, generation: Long, status: String, reason: String = "") = transaction { sql ->
         val values = ContentValues().apply { put("status", status) }
-        writableDatabase.update("doc", values, "id=? AND import_generation=?", arrayOf(docId.toString(), generation.toString()))
+        if (sql.update("doc", values, "id=? AND import_generation=?", arrayOf(docId.toString(), generation.toString())) == 1) {
+            sql.execSQL("UPDATE library_doc SET problem=? WHERE id=?", arrayOf(reason.take(180), docId))
+            if (status == "ready") Library.activate(sql, docId)
+        }
     }
 
     fun commitImportPage(docId: Long, generation: Long, page: Int, total: Int,
-        chars: Int, items: List<Triple<Int, String, FloatArray>>): Boolean = transaction { database ->
+        chars: Int, items: List<Triple<Int, String, FloatArray>>, raw: String? = null,
+                         method: String = "原文", offsets: List<Int> = emptyList()): Boolean = transaction { database ->
         if (importGeneration(docId) != generation) return@transaction false
         val document = docById(docId) ?: return@transaction false
         database.delete("chunk", "doc_id=? AND page=?", arrayOf(docId.toString(), page.toString()))
-        addChunks(document.kbId, docId, items)
+        if (raw != null) database.execSQL(
+            "INSERT OR REPLACE INTO source_unit(doc_id,page,body,method) VALUES(?,?,?,?)",
+            arrayOf(docId,page,raw,method))
+        addChunks(document.kbId, docId, items, offsets)
         val values = ContentValues().apply {
             put("pages", total); put("pages_done", page); put("chars", chars); put("status", "embedding")
         }
         database.update("doc", values, "id=?", arrayOf(docId.toString()))
-        Hybrid.invalidate(document.kbId)
         true
     }
 
-    fun addChunks(kbId: Long, docId: Long, chunks: List<Triple<Int, String, FloatArray>>) {
+    fun addChunks(kbId: Long, docId: Long, chunks: List<Triple<Int, String, FloatArray>>, offsets: List<Int> = emptyList()) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            for ((page, text, emb) in chunks) {
+            for ((i, chunk) in chunks.withIndex()) {
+                val (page, text, emb) = chunk
                 val cv = ContentValues().apply {
                     put("kb_id", kbId)
                     put("doc_id", docId)
                     put("page", page)
                     put("text", text)
                     put("emb", floatsToBytes(emb))
+                    put("position", offsets.getOrNull(i) ?: 0)
                 }
-                db.insertOrThrow("chunk", null, cv)
+                val id = db.insertOrThrow("chunk", null, cv)
+                Hybrid.index(db, id, text)
             }
             db.setTransactionSuccessful()
         } finally {
@@ -1416,7 +1402,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     fun chunksOfKb(kbId: Long): List<StoredChunk> {
         val out = ArrayList<StoredChunk>()
         readableDatabase.rawQuery(
-            "SELECT c.id,c.doc_id,d.name,c.page,c.text,c.emb FROM chunk c JOIN doc d ON d.id=c.doc_id WHERE c.kb_id=?",
+            "SELECT c.id,c.doc_id,d.name,c.page,c.text,c.emb FROM chunk c JOIN doc d ON d.id=c.doc_id JOIN library_doc l ON l.id=d.id WHERE d.status=\u0027ready\u0027 AND l.archived=0 AND c.kb_id=?",
             arrayOf(kbId.toString())
         ).use { c ->
             while (c.moveToNext()) {
@@ -1431,19 +1417,12 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         return out
     }
 
-    fun documentText(docId: Long, page: Int): String {
-        val parts = ArrayList<String>()
-        readableDatabase.rawQuery("SELECT text FROM chunk WHERE doc_id=? AND page=? ORDER BY id",
-            arrayOf(docId.toString(), page.toString())).use { c -> while (c.moveToNext()) parts.add(c.getString(0)) }
-        return parts.joinToString("\n\n")
-    }
+    fun documentText(docId: Long, page: Int): String = Library.unit(this, docId, page).first
 
-    fun chunkCount(kbId: Long): Int {
-        readableDatabase.rawQuery("SELECT COUNT(*) FROM chunk WHERE kb_id=?", arrayOf(kbId.toString())).use { c ->
-            if (c.moveToFirst()) return c.getInt(0)
-        }
-        return 0
-    }
+    fun chunkCount(kbId: Long): Int = readableDatabase.rawQuery(
+        "SELECT COUNT(*) FROM chunk c JOIN doc d ON d.id=c.doc_id JOIN library_doc l ON l.id=d.id " +
+            "WHERE c.kb_id=? AND d.status='ready' AND l.archived=0", arrayOf(kbId.toString())
+    ).use { it.moveToFirst(); it.getInt(0) }
 
     fun getSetting(key: String): String? {
         readableDatabase.rawQuery("SELECT v FROM setting WHERE k=?", arrayOf(key)).use { c ->

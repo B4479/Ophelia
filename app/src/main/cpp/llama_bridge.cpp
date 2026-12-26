@@ -54,10 +54,7 @@ bool ends_with_any(const std::string & text, const std::vector<std::string> & ma
 
 const std::vector<std::string> & default_stops() {
     static const std::vector<std::string> v = {
-            "<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|eot_id|>",
-            "<|start_header_id|>", "<|end_header_id|>", "<|end|>",
-            "<start_of_turn>", "<end_of_turn>", "</s>",
-            "[gMASK]", "<sop>", "<|user|>", "<|assistant|>", "<|system|>",
+        "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end|>", "<end_of_turn>", "</s>",
     };
     return v;
 }

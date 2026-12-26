@@ -175,8 +175,6 @@ class Embedder(context: Context, modelAsset: String = "bge-small-zh-v1.5.onnx") 
         return runOnce(ids)
     }
 
-    fun embedAll(texts: List<String>): List<FloatArray> = texts.map { embed(it) }
-
     override fun close() {
         session.close()
     }

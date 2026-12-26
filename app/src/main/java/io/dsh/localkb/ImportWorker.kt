@@ -20,17 +20,23 @@ import java.io.File
  * 输入：docId（doc 表里必须已有 src_path 与 pages_done）。
  */
 class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-
+    companion object { private val slots = kotlinx.coroutines.sync.Semaphore(1) }
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val docId = inputData.getLong("docId", -1L)
         if (docId <= 0) return@withContext Result.failure()
         val db = Db(applicationContext)
+        slots.acquire()
         try {
-            val doc = db.docById(docId) ?: return@withContext Result.failure()
-            val generation = db.importGeneration(docId) ?: return@withContext Result.failure()
+            val generation = inputData.getLong("generation",-1)
+            val doc = db.transaction {
+                if(db.importGeneration(docId)!=generation) null else db.docById(docId)
+            } ?: return@withContext Result.success()
+            val force = db.readableDatabase.rawQuery("SELECT ocr_page FROM library_doc WHERE id=?",arrayOf(docId.toString()))
+                .use { if(it.moveToFirst()) it.getInt(0) else 0 }
+            val previous=if(force==0) 0L else Library.editions(db,doc.kbId)[docId]?.replaces ?: 0L
             val src = doc.srcPath?.let { File(it) }
             if (src == null || !src.isFile) {
-                db.importStatus(docId, generation, "failed")
+                db.importStatus(docId,generation,"failed","原件不存在，请重新选择")
                 return@withContext Result.failure()
             }
             if (doc.status == "ready") return@withContext Result.success()
@@ -38,22 +44,39 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             val job = kotlinx.coroutines.currentCoroutineContext()
             try {
                 db.importStatus(docId, generation, "parsing")
-                val embedder = EmbedderHolder.get(applicationContext)
-                Extract.forEachPage(applicationContext, src, doc.kind, doc.pagesDone + 1,
-                    cancelled = { isStopped || !job.isActive }) { total, page, text ->
+                val embedder = runCatching { EmbedderHolder.get(applicationContext) }.getOrNull()
+                var method = "原文"
+                Extract.forEachPage(applicationContext,src,doc.kind,doc.pagesDone+1,
+                    cancelled = { isStopped || !job.isActive },forceOcr=force,method={ method=it },
+                    reuse={ page -> Library.unit(db,previous,page).takeUnless { it.second.startsWith("旧版") } }) { total,page,original ->
                     job.ensureActive()
+                    val text=original.replace("\r","").replace(Regex("\n{3,}"),"\n\n").trim()
+                    require(text.length<=300000) { "单页文字过多，请将文档分页" }
+                    val offsets = mutableListOf<Int>()
+                    var pos=0
                     val items = Chunker.split(text).map { chunk ->
                         job.ensureActive()
-                        Triple(page, chunk, embedder.embed(chunk))
+                        val start = text.indexOf(chunk,pos).coerceAtLeast(0)
+                        offsets.add(start)
+                        pos=start+maxOf(1,chunk.length-100)
+                        Triple(page,chunk,embedder?.embed(chunk) ?: FloatArray(0))
                     }
-                    val newChars = chars + text.length
                     job.ensureActive()
-                    if (!db.commitImportPage(docId, generation, page, total, newChars, items))
+                    chars+=text.length
+                    if (!db.commitImportPage(docId,generation,page,total,chars,items,text,method,offsets))
                         throw kotlinx.coroutines.CancellationException("导入已替换或文档已删除")
-                    chars = newChars
                 }
-                db.importStatus(docId, generation, if (chars > 0) "ready" else "empty")
-                Hybrid.invalidate(doc.kbId)
+                db.transaction { sql ->
+                    if(db.importGeneration(docId)!=generation) return@transaction
+                    val complete = sql.rawQuery("""SELECT 1 FROM doc WHERE id=? AND pages=pages_done
+                        AND pages=(SELECT COUNT(*) FROM source_unit WHERE doc_id=doc.id)
+                        AND EXISTS(SELECT 1 FROM chunk WHERE doc_id=doc.id)""",arrayOf(docId.toString())).use { it.moveToFirst() }
+                    if(chars>0) check(complete) { "页数不完整，请重建索引" }
+                    sql.execSQL("UPDATE library_doc SET profile=? WHERE id=?",
+                        arrayOf(if(embedder==null) "keyword" else Library.PROFILE,docId))
+                    db.importStatus(docId,generation,if(chars>0) "ready" else "empty",
+                        when { chars==0 -> "没有可读取的文字"; embedder==null -> "仅关键词检索，可重建"; else -> "" })
+                }
                 Result.success()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 db.importStatus(docId, generation, "paused")
@@ -62,88 +85,133 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 Log.e("ImportWorker", "import failed doc=$docId", error)
                 val permanent = error is java.io.FileNotFoundException ||
                     error is java.util.zip.ZipException || error is IllegalArgumentException
-                db.importStatus(docId, generation, if (permanent || runAttemptCount >= 3) "failed" else "paused")
+                db.importStatus(docId, generation, if (permanent || runAttemptCount >= 3) "failed" else "paused",error.message ?: "解析失败")
                 if (permanent || runAttemptCount >= 3) Result.failure() else Result.retry()
             }
-        } finally { db.close() }
+        } finally { db.close(); slots.release() }
     }
 }
 
 object ImportQueue {
 
-    /** 入队：复制原件到私有目录，插 doc 行，再交给 WorkManager。 */
-    fun enqueue(context: Context, db: Db, kbId: Long, uri: Uri, displayName: String): Long {
-        val kind = Extract.kindOf(displayName)
-        val ext = displayName.substringAfterLast('.', "bin").lowercase().take(8)
-        val dir = File(context.filesDir, "docs")
-        if (!dir.exists()) dir.mkdirs()
-        // P2-4：先复制到临时文件，成功后才建 doc 行，避免幽灵文档
-        val tmp = File(dir, "tmp_${System.currentTimeMillis()}.$ext")
+    fun digest(input: java.io.InputStream, output: java.io.OutputStream?=null): String {
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        val buffer=ByteArray(65536)
+        while(true) {
+            val n=input.read(buffer)
+            if(n<0) break
+            hash.update(buffer,0,n)
+            output?.write(buffer,0,n)
+        }
+        return hash.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun enqueue(context: Context, db: Db, kbId: Long, uri: Uri, displayName: String,
+                replaces: Long=0, recover: Long=0, ocr: Int=0, expected: String?=null): Long {
+        val kind=Extract.kindOf(displayName)
+        require(kind!="unknown")
+        val dir=File(context.filesDir,"docs").apply { mkdirs() }
+        val ext=displayName.substringAfterLast('.').lowercase()
+        val dest=File(dir,"source_${java.util.UUID.randomUUID()}.$ext")
+        val tmp=File(dir,dest.name+".part")
+        val id=db.transaction {
+            require(db.listKbs().any { it.id==kbId })
+            val id = if(recover!=0L) {
+                val old=requireNotNull(db.docById(recover))
+                check(old.kbId==kbId && old.status!="ready" && old.kind==kind)
+                db.resetImport(recover)
+                recover
+            } else db.addDoc(kbId,displayName,kind)
+            db.setDocStatus(id,"copying")
+            id
+        }
+        val generation=requireNotNull(db.importGeneration(id))
         try {
-            context.contentResolver.openInputStream(uri).use { input ->
-                requireNotNull(input) { "无法读取文件" }
-                tmp.outputStream().use { out -> input.copyTo(out) }
+            val sha = requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+                tmp.outputStream().use { digest(input,it) }
             }
-        } catch (t: Throwable) {
-            runCatching { tmp.delete() }
-            throw t
+            check(expected==null || sha==expected) { "原件已变化，请重新选择" }
+            db.transaction { sql ->
+                check(db.importGeneration(id)==generation)
+                val prior = Library.editions(db,kbId)
+                val old=prior[replaces]
+                if(replaces!=0L) requireNotNull(old)
+                if(replaces==0L && prior.values.any { it.id!=id && it.fingerprint==sha }) {
+                    if(recover==0L) sql.delete("doc","id=?",arrayOf(id.toString()))
+                    else db.importStatus(id,generation,"failed","同库已有此原件")
+                    return@transaction
+                }
+                check(tmp.renameTo(dest)) { "无法保存原件" }
+                val version=old?.let { ((it.version.toIntOrNull() ?: 1)+1).toString() } ?: "1"
+                sql.execSQL("UPDATE library_doc SET digest=?,version=?,tags=?,replaces=?,ocr_page=? WHERE id=?",
+                    arrayOf(sha,version,old?.tags.orEmpty(),replaces,ocr,id))
+                db.setDocSource(id,dest.absolutePath)
+            }
+            if(!dest.exists()) return 0
+            enqueueWork(context,id,generation,true)
+            return id
+        } catch(e: Throwable) {
+            db.importStatus(id,generation,"failed",e.message ?: "复制失败，请重新选择")
+            throw e
+        } finally { tmp.delete() }
+    }
+
+    private fun enqueueWork(context: Context,id: Long,generation: Long,replace: Boolean) {
+        val req=OneTimeWorkRequestBuilder<ImportWorker>()
+            .setInputData(workDataOf("docId" to id,"generation" to generation))
+            .addTag("import").addTag("indexed22").build()
+        WorkManager.getInstance(context).enqueueUniqueWork("import_$id",
+            if(replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,req)
+    }
+
+    fun retry(context: Context,db: Db,doc: DocItem,ocr: Int=0) {
+        val file=doc.srcPath?.let { File(it) }
+        check(file?.isFile==true) { "请重新选择文件" }
+        if(doc.status=="ready") {
+            enqueue(context,db,doc.kbId,Uri.fromFile(file!!),doc.name,doc.id,ocr=ocr)
+        } else {
+            val gen=db.transaction { db.resetImport(doc.id); requireNotNull(db.importGeneration(doc.id)) }
+            enqueueWork(context,doc.id,gen,true)
         }
-        val docId = db.addDoc(kbId, displayName, kind)
-        val dest = File(dir, "doc_$docId.$ext")
-        if (!tmp.renameTo(dest)) {
-            runCatching { tmp.delete() }
-            db.deleteDocRow(docId)
-            error("临时文件重命名失败")
-        }
-        db.setDocSource(docId, dest.absolutePath)
-        enqueueWork(context, docId)
-        return docId
     }
 
-    fun enqueueWork(context: Context, docId: Long, replace: Boolean = false) {
-        val req = OneTimeWorkRequestBuilder<ImportWorker>()
-            .setInputData(workDataOf("docId" to docId))
-            .addTag("import")
-            .build()
-        WorkManager.getInstance(context)
-            .enqueueUniqueWork("import_$docId", if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP, req)
-    }
-
-    /** 重试失败的导入：清掉半成品片段，重置进度后重新排队（原件仍在私有目录）。 */
-    fun retry(context: Context, db: Db, doc: DocItem): Boolean {
-        val src = doc.srcPath?.let { File(it) }
-        if (src == null || !src.isFile) return false
-        db.resetImport(doc.id)
-        Hybrid.invalidate(doc.kbId)
-        enqueueWork(context, doc.id, replace = true)
-        return true
-    }
-
-    /** 启动时恢复所有未完成的导入。 */
-    fun resumeAll(context: Context, db: Db) {
-        val work = WorkManager.getInstance(context)
+    fun resumeAll(context: Context,db: Db) {
+        val work=WorkManager.getInstance(context)
+        db.writableDatabase.execSQL("""UPDATE doc SET status='failed' WHERE status='copying'
+            OR (src_path IS NULL AND status IN ('queued','parsing','embedding','paused'))""")
+        Library.drain(db)
+        Library.cleanMedia(db)
+        val known=db.readableDatabase.rawQuery("SELECT src_path FROM doc WHERE src_path IS NOT NULL",null)
+            .use { buildSet { while(it.moveToNext()) add(it.getString(0)) } }
+        File(context.filesDir,"docs").listFiles()?.filter {
+            (it.name.startsWith("source_") || it.name.startsWith("tmp_")) && it.absolutePath !in known &&
+                it.lastModified()<System.currentTimeMillis()-3600000
+        }?.forEach { it.delete() }
         for (d in db.pendingDocs()) {
-            if (work.getWorkInfosForUniqueWork("import_${d.id}").get().any { !it.state.isFinished }) continue
-            enqueueWork(context, d.id)
+            val gen=db.importGeneration(d.id) ?: continue
+            if(work.getWorkInfosForUniqueWork("import_${d.id}").get().any { !it.state.isFinished && "indexed22" in it.tags }) continue
+            enqueueWork(context,d.id,gen,true)
         }
-    }
-
-    /** 删除知识库前取消该库全部导入任务。 */
-    fun cancelAllForKb(context: Context, db: Db, kbId: Long) {
-        db.listDocs(kbId).forEach { d ->
-            runCatching {
-                WorkManager.getInstance(context).cancelUniqueWork("import_${d.id}")
+        Hybrid.prepare(db)
+        db.listKbs().forEach { kb ->
+            for (e in Library.editions(db,kb.id).values.filter { it.fingerprint.isEmpty() }) {
+                val f=db.docById(e.id)?.srcPath?.let { File(it) } ?: continue
+                if(f.isFile) runCatching {
+                    val sha=f.inputStream().use { digest(it) }
+                    db.writableDatabase.execSQL("UPDATE library_doc SET digest=? WHERE id=? AND digest=''",arrayOf(sha,e.id))
+                }
             }
         }
     }
 
-    fun cancel(context: Context, docId: Long) {
-        WorkManager.getInstance(context).cancelUniqueWork("import_$docId")
+    fun cancelAllForKb(context: Context,db: Db,kbId: Long) {
+        db.listDocs(kbId).forEach { cancel(context,it.id) }
     }
-
-    fun deleteDoc(context: Context, db: Db, doc: DocItem) {
-        cancel(context, doc.id)
-        doc.srcPath?.let { runCatching { File(it).delete() } }
+    private fun cancel(context: Context,id: Long) {
+        WorkManager.getInstance(context).cancelUniqueWork("import_$id")
+    }
+    fun deleteDoc(context: Context,db: Db,doc: DocItem) {
+        cancel(context,doc.id)
         db.deleteDoc(doc.id)
     }
 }

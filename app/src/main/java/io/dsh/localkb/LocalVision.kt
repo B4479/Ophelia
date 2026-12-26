@@ -26,25 +26,6 @@ object LocalVision {
     private external fun nativeIsReady(handle: Long): Boolean
     private external fun nativeFree(handle: Long)
 
-    fun isReady(context: Context): Boolean = synchronized(lock) {
-        handle != 0L && nativeIsReady(handle)
-    }
-
-    fun isInstalled(context: Context): Boolean =
-        LocalModels.isInstalled(context, LocalModels.VISION) &&
-            LocalModels.isInstalled(context, LocalModels.VISION_MMPROJ)
-
-    /** 加载模型（首次调用约 2–5 秒）。 */
-    fun ensureLoaded(context: Context): Boolean = synchronized(lock) {
-        if (handle != 0L && nativeIsReady(handle)) return true
-        if (!isInstalled(context)) return false
-        val model = LocalModels.file(context, LocalModels.VISION).absolutePath
-        val mmproj = LocalModels.file(context, LocalModels.VISION_MMPROJ).absolutePath
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-        handle = nativeLoad(model, mmproj, threads)
-        handle != 0L
-    }
-
     fun unload() = synchronized(lock) { unloadLocked() }
 
     private fun unloadLocked() {
@@ -82,30 +63,6 @@ object LocalVision {
             bmp.recycle()
             nativeDescribe(handle, rgb, w, h, prompt, maxTokens).ifBlank { "（没有识别出内容）" }
         }
-    }
-
-    fun describe(context: Context, imagePath: String, prompt: String, maxTokens: Int = 256): Result<String> =
-        runCatching {
-            synchronized(lock) {
-                if (!ensureLoadedLocked(context)) error("本地识图模型未安装")
-                val bmp = decodeScaled(imagePath) ?: error("图片读取失败")
-                val rgb = toRgb(bmp)
-                val w = bmp.width
-                val h = bmp.height
-                bmp.recycle()
-                val out = nativeDescribe(handle, rgb, w, h, prompt, maxTokens)
-                out.ifBlank { "（没有识别出内容）" }
-            }
-        }
-
-    private fun ensureLoadedLocked(context: Context): Boolean {
-        if (handle != 0L && nativeIsReady(handle)) return true
-        if (!isInstalled(context)) return false
-        val model = LocalModels.file(context, LocalModels.VISION).absolutePath
-        val mmproj = LocalModels.file(context, LocalModels.VISION_MMPROJ).absolutePath
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-        handle = nativeLoad(model, mmproj, threads)
-        return handle != 0L
     }
 
     private fun decodeScaled(path: String, maxSide: Int = 768): Bitmap? {
