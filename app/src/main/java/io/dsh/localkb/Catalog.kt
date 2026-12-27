@@ -189,11 +189,16 @@ object Catalog {
     @Synchronized
     fun delete(context: Context, m: Model): Boolean {
         if (m.builtin) return false
-        if (m.type == TYPE_VISION) LocalVision.unload() else LocalLlm.unload()
-        var ok = runCatching { file(context, m).delete() }.getOrDefault(false)
-        mmprojFile(context, m)?.let { ok = runCatching { it.delete() }.getOrDefault(false) || ok }
-        return ok
+        ModelMemory.release(m.type)
+        return files(context,m).flatMap { listOf(it,File(it.path+".part")) }
+            .map { !it.exists() || it.delete() }.all { it }
     }
+
+    fun files(context:Context,m:Model)=listOfNotNull(file(context,m),mmprojFile(context,m))
+    fun remaining(context:Context,m:Model)=files(context,m).mapIndexed { i,f ->
+        val size=if(i==0) m.sizeBytes else m.mmprojSizeBytes
+        if(f.isFile && f.length()==size) 0L else (size-File(f.path+".part").length()).coerceAtLeast(0)
+    }.sum()
 
     /** 下载（主模型 + 可选 mmproj），进度回调为 0..1。 */
     @Synchronized

@@ -1,0 +1,55 @@
+name: Verify signed Android upgrade
+on:
+  push:
+    branches: ['verify/v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Candidate release tag
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'B4479/Ophelia'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Retrieve signed assets and check SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag=${REQUESTED:-${GITHUB_REF_NAME#verify/}}
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          repo="/repos/$GITHUB_REPOSITORY"
+          gh api "$repo/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          for v in v0.5.0 "$tag"; do
+            folder="$RUNNER_TEMP/$v"
+            mkdir -p "$folder"
+            for name in SHA256SUMS "Ophelia-$v-arm64-v8a.apk" SOURCE-COMMIT.txt; do
+              id=$(jq -er --arg tag "$v" --arg file "$name" '.[] | select(.tag_name==$tag) | .assets[] | select(.name==$file) | .id' "$RUNNER_TEMP/releases.json")
+              gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$id" > "$folder/$name"
+            done
+            (cd "$folder" && sha256sum -c SHA256SUMS)
+          done
+          test "$(tr -d '\r\n' < "$RUNNER_TEMP/$tag/SOURCE-COMMIT.txt")" = "$GITHUB_SHA"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Boot disposable API 35 device and test an in-place upgrade
+        run: |
+          set -euo pipefail
+          sudo chmod 666 /dev/kvm
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          sdkmanager 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd -n upgrade -k 'system-images;android-35;google_apis;x86_64' --force
+          emulator -avd upgrade -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -no-metrics > "$RUNNER_TEMP/emu.log" 2>&1 &
+          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
+          timeout 360 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 2; done' || { tail -50 "$RUNNER_TEMP/emu.log"; exit 1; }
+          adb shell input keyevent 82
+          adb shell getprop ro.product.cpu.abilist
+          python3 tools/upgrade_smoke.py "$RUNNER_TEMP/v0.5.0/Ophelia-v0.5.0-arm64-v8a.apk" "$RUNNER_TEMP/$TAG/Ophelia-$TAG-arm64-v8a.apk" "${TAG#v}"

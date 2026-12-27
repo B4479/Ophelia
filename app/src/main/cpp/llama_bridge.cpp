@@ -227,8 +227,27 @@ Java_io_dsh_localkb_LocalLlm_nativeGenerate(
 
     // prompt 可能几千 token，必须按 n_batch 分批 decode，
     // 一次性提交超过 n_batch 会在 llama_context::decode 里 ggml_abort（闪退）
-    const int n_batch = 512;
+    // Kotlin 回调
+    jclass sinkCls = nullptr;
+    jmethodID onToken = nullptr;
+    if (sink != nullptr) {
+        sinkCls = env->GetObjectClass(sink);
+        onToken = env->GetMethodID(sinkCls, "onToken", "(Ljava/lang/String;)Z");
+    }
+
+    auto continuing = [&]() {
+        if (onToken == nullptr) return true;
+        jstring empty = env->NewStringUTF("");
+        const jboolean cont = env->CallBooleanMethod(sink, onToken, empty);
+        env->DeleteLocalRef(empty);
+        return !env->ExceptionCheck() && cont != JNI_FALSE;
+    };
+    const int n_batch = 256;
     for (int off = 0; off < n; off += n_batch) {
+        if (!continuing()) {
+            if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/util/concurrent/CancellationException"), "已停止生成");
+            return nullptr;
+        }
         const int cnt = (n - off < n_batch) ? (n - off) : n_batch;
         llama_batch batch = llama_batch_get_one(tokens.data() + off, cnt);
         if (llama_decode(s->ctx, batch) != 0) {
@@ -250,18 +269,12 @@ Java_io_dsh_localkb_LocalLlm_nativeGenerate(
     }
     for (const auto token : tokens) llama_sampler_accept(smpl, token);
 
-    // Kotlin 回调
-    jclass sinkCls = nullptr;
-    jmethodID onToken = nullptr;
-    if (sink != nullptr) {
-        sinkCls = env->GetObjectClass(sink);
-        onToken = env->GetMethodID(sinkCls, "onToken", "(Ljava/lang/String;)Z");
-    }
-
     std::string out;
     std::string pending;
     bool stopped = false;
     bool cancelled = false;
+    bool failed = false;
+    bool finished = false;
     auto emit = [&](size_t count) {
         if (count == 0) return true;
         std::string piece = pending.substr(0, count);
@@ -274,15 +287,9 @@ Java_io_dsh_localkb_LocalLlm_nativeGenerate(
         return !env->ExceptionCheck() && cont != JNI_FALSE;
     };
     for (int i = 0; i < limit && !stopped; ++i) {
-        // The empty callback polls cancellation even when no complete character can be emitted.
-        if (onToken != nullptr) {
-            jstring empty = env->NewStringUTF("");
-            const jboolean cont = env->CallBooleanMethod(sink, onToken, empty);
-            env->DeleteLocalRef(empty);
-            if (env->ExceptionCheck() || cont == JNI_FALSE) { cancelled = true; break; }
-        }
+        if (!continuing()) { cancelled = true; break; }
         llama_token id = llama_sampler_sample(smpl, s->ctx, -1);
-        if (llama_vocab_is_eog(s->vocab, id)) break;
+        if (llama_vocab_is_eog(s->vocab, id)) { finished = true; break; }
         std::vector<char> piece(256);
         int len = llama_token_to_piece(s->vocab, id, piece.data(), static_cast<int>(piece.size()), 0, true);
         if (len < 0) {
@@ -301,13 +308,19 @@ Java_io_dsh_localkb_LocalLlm_nativeGenerate(
         llama_batch one = llama_batch_get_one(&id, 1);
         if (llama_decode(s->ctx, one) != 0) {
             LOGE("decode token failed at %d", i);
+            failed = true;
             break;
         }
     }
-    if (!cancelled && !stopped) emit(complete_utf8_prefix(pending, pending.size()));
+    if (!failed && !cancelled && !stopped && !emit(complete_utf8_prefix(pending, pending.size()))) cancelled = true;
     if (sinkCls != nullptr) env->DeleteLocalRef(sinkCls);
     llama_sampler_free(smpl);
-    return utf8_to_java(env, out);
+    if (env->ExceptionCheck()) return nullptr;
+    if (failed) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "本地模型解码中断");
+    else if (cancelled) env->ThrowNew(env->FindClass("java/util/concurrent/CancellationException"), "已停止生成");
+    else if (!stopped && !finished) env->ThrowNew(env->FindClass("io/dsh/localkb/OutputLimitException"), "已达到输出上限");
+    else return utf8_to_java(env, out);
+    return nullptr;
 
 }
 

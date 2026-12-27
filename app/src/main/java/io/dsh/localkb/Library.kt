@@ -6,7 +6,7 @@ import java.io.File
 import java.util.UUID
 
 data class Edition(val id: Long, val version: String, val date: String, val tags: String, val archived: Boolean,
-                   val problem: String, val replaces: Long, val fingerprint: String)
+                   val problem: String, val replaces: Long, val fingerprint: String, val profile:String="", val rebuilding:Boolean=false)
 
 data class Sources(val libraries: List<Long>, val docs: List<Long>, val key: String, val local: Boolean,
                    val mode: String, val compare: Boolean, val excluded: Set<Long>, val pins: Set<Long>)
@@ -18,6 +18,8 @@ object Library {
         sql.execSQL("""CREATE TABLE IF NOT EXISTS library_doc(id INTEGER PRIMARY KEY, digest TEXT DEFAULT '',
             version TEXT DEFAULT '1',tags TEXT DEFAULT '',active_date TEXT DEFAULT '',archived INTEGER DEFAULT 0,
             problem TEXT DEFAULT '',profile TEXT DEFAULT '',replaces INTEGER DEFAULT 0,ocr_page INTEGER DEFAULT 0)""")
+        sql.execSQL("CREATE TABLE IF NOT EXISTS index_rebuild(original INTEGER PRIMARY KEY,stage INTEGER UNIQUE NOT NULL)")
+        sql.execSQL("CREATE TRIGGER IF NOT EXISTS clear_stage AFTER DELETE ON doc BEGIN DELETE FROM index_rebuild WHERE stage=OLD.id; END")
         sql.execSQL("CREATE INDEX IF NOT EXISTS lib_digest ON library_doc(digest)")
         sql.execSQL("CREATE TABLE IF NOT EXISTS source_unit(doc_id INTEGER,page INTEGER,body TEXT,method TEXT,PRIMARY KEY(doc_id,page))")
         sql.execSQL("CREATE TABLE IF NOT EXISTS project_note(id INTEGER PRIMARY KEY AUTOINCREMENT,kb_id INTEGER,body TEXT,refs TEXT,created INTEGER)")
@@ -49,13 +51,15 @@ object Library {
         List(a.length()) { a.getLong(it) }.filter { it > 0 }.distinct()
     }.getOrDefault(emptyList())
 
+    private const val EDITIONS="""SELECT l.id,version,active_date,tags,archived,problem,replaces,digest,profile,r.stage
+        FROM library_doc l JOIN doc d ON d.id=l.id LEFT JOIN index_rebuild r ON r.original=l.id """
+    private fun edition(c:android.database.Cursor)=Edition(c.getLong(0),c.getString(1),c.getString(2),
+        c.getString(3),c.getInt(4)==1,c.getString(5),c.getLong(6),c.getString(7),c.getString(8),!c.isNull(9))
+    fun edition(db:Db,id:Long)=db.readableDatabase.rawQuery(EDITIONS+" WHERE l.id=?",arrayOf(id.toString()))
+        .use { if(it.moveToFirst()) edition(it) else null }
     fun editions(db: Db, kb: Long) = db.readableDatabase.rawQuery(
-        """SELECT l.id,version,active_date,tags,archived,problem,replaces,digest FROM library_doc l
-            JOIN doc d ON d.id=l.id WHERE kb_id=? ORDER BY l.id DESC""", arrayOf(kb.toString())
-    ).use { c -> buildMap {
-        while (c.moveToNext()) put(c.getLong(0), Edition(c.getLong(0), c.getString(1), c.getString(2),
-            c.getString(3), c.getInt(4)==1, c.getString(5), c.getLong(6), c.getString(7)))
-    } }
+        EDITIONS+" WHERE kb_id=? AND l.id NOT IN (SELECT stage FROM index_rebuild) ORDER BY l.id DESC",arrayOf(kb.toString())
+    ).use { c -> buildMap { while(c.moveToNext()) put(c.getLong(0),edition(c)) } }
 
     fun activate(sql: SQLiteDatabase, id: Long) {
         sql.execSQL("""UPDATE library_doc SET archived=1 WHERE id=(SELECT replaces FROM library_doc WHERE id=?)

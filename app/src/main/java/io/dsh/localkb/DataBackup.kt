@@ -17,7 +17,7 @@ object DataBackup {
     private val tables = legacyTables + listOf("library_doc","source_unit","project_note")
     @Volatile var busy = false
         private set
-    private const val FORMAT = "ophelia-tables-2"
+    private const val FORMAT = "ophelia-tables-3"
     private fun insert(sql: SQLiteDatabase, name: String, row: ContentValues) {
         if (name=="library_doc") sql.replaceOrThrow(name,null,row) else sql.insertOrThrow(name,null,row)
     }
@@ -194,10 +194,11 @@ object DataBackup {
     private fun readTables(data: DataInputStream, stage: SQLiteDatabase, base: File, references: MutableSet<String>) {
         val first = data.readUTF()
         val legacy = first == "setting"
-        require(legacy || first == FORMAT) { "不支持的备份版本" }
+        require(legacy || first=="ophelia-tables-2" || first == FORMAT) { "不支持的备份版本" }
         for (table in if(legacy) legacyTables else tables) {
             if (!legacy || table != "setting") require(data.readUTF()==table)
             val expected = columns(stage,table).filterNot {
+                (first!=FORMAT && table=="message" && it=="device_only") ||
                 legacy && ((table=="message" && it in setOf("state","scope_key")) ||
                     (table=="chunk" && it=="position"))
             }
@@ -218,6 +219,7 @@ object DataBackup {
                     val key=row.getAsString("k")
                     require(key !in excluded && !key.startsWith("allowed_cloud_"))
                 }
+                if(table=="message" && first==FORMAT) require(row.getAsInteger("device_only") in 0..1)
                 if (table == "cloud_model") require(row.getAsString("api_key") == "")
                 mapFiles(table, row) { path, root ->
                     validatePath(path)

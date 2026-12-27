@@ -175,7 +175,6 @@ object Extract {
         val delimiter = if(file.extension.lowercase()=="tsv") '\t' else ','
         file.bufferedReader(encoding).use { reader ->
             var header=""
-            var heading=""
             var page=0
             var row=0
             var quoted=false
@@ -183,7 +182,7 @@ object Extract {
             val body=StringBuilder()
             fun flush() {
                 if (body.isNotBlank()) {
-                    val prefix = if(table) "【表格】$header\n" else heading
+                    val prefix = if(table) "【表格】$header\n" else ""
                     emit(++page,prefix+body.toString().trimEnd())
                 }
                 body.clear()
@@ -197,11 +196,9 @@ object Extract {
                     if(body.length+header.length+t.length>400) flush()
                     body.append("行$row\t").append(t).append('\n')
                 } else {
-                    if(t.startsWith("#")) {
-                        flush()
-                        heading=t.take(200)+"\n"
-                        return
-                    }
+                    // Headings are boundaries, never substitutes for the actual source.
+                    if(file.extension.lowercase() in setOf("md","markdown") && t.startsWith("#") &&
+                        body.length > 600) flush()
                     if(body.length+t.length>1800) flush()
                     body.append(t).append('\n')
                 }
@@ -211,18 +208,22 @@ object Extract {
                 val ch=reader.read()
                 if(ch==-1) break
                 val c=ch.toChar()
-                if(c=='\r') continue
+                if(c=='\r') {
+                    reader.mark(1)
+                    if(reader.read()!='\n'.code) reader.reset()
+                    if(!quoted) addRow() else line.append('\n')
+                    continue
+                }
                 if(table && c=='"') quoted=!quoted
                 if(c=='\n' && !quoted) addRow() else {
                     line.append(c)
-                    if(!table && line.length>=1800) addRow()
+                    if(!table && line.length>=1800 && !c.isHighSurrogate()) addRow()
                     require(line.length<=120000) { "单行过长，无法可靠处理 $delimiter 分隔的记录" }
                 }
             }
             require(!quoted) { "CSV 引号未闭合" }
             if(line.isNotEmpty()) addRow()
             if(table && row==1) emit(1,header)
-            else if(heading.isNotEmpty() && body.isBlank()) emit(++page,heading)
             else flush()
         }
     }

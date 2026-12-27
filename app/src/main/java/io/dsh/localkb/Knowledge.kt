@@ -13,7 +13,7 @@ object Knowledge {
 
     fun search(context: Context, db: Db, source: Sources, question: String, history: List<MessageRow>,
                attachment: String, embed:(String)->FloatArray={ EmbedderHolder.get(context).embed(it) }): Findings {
-        val comparing=source.compare || Regex("比较|差别|对比|变化|冲突|矛盾|不同|异同|各自").containsMatchIn(question)
+        val comparing=source.compare || Regex("(?:两|多|各|不同|新旧|多个|两个|这两)(?:份|个|本|篇|张)?(?:文件|文档|版本|资料|合同|报告|制度|表格)|跨文档|新旧版|旧版.*新版|新版.*旧版").containsMatchIn(question)
         val hints = history.lastOrNull { it.role=="user" }?.content.orEmpty().take(96)
         val prior = history.lastOrNull { it.role=="assistant" }?.citations
         val prevDocs = references(prior).filter { it.optBoolean("used") }.map { it.optLong("docId") }
@@ -29,13 +29,13 @@ object Knowledge {
             else -> ""
         }
         if(empty.isNotBlank()) return Findings(emptyList(),emptyList(),comparing,empty,"",question,0)
-        fun lookup(q: String): List<Hit> {
-            val v=runCatching { embed(q) }.getOrDefault(FloatArray(0))
-            return Hybrid.searchMulti(db,source.libraries,q,v,tops,if(comparing) 40 else 16,source,comparing)
-        }
         val queries=listOf(question, if(supplement.isEmpty()) question else "$question $supplement").distinct()
-        val raw=queries.flatMap { lookup(it) }
-        val merged=raw.sortedByDescending { it.score + if(follow && it.docId in prevDocs) .03f else 0f }.distinctBy { it.chunkId }
+        val raw=Hybrid.searchBatch(db,source.libraries,queries.map { query ->
+            query to runCatching { embed(query) }.getOrDefault(FloatArray(0))
+        },tops,if(comparing) 40 else 16,source,comparing)
+        val merged=raw.sortedWith(compareByDescending<Hit> { useful(it) }.thenByDescending {
+            it.score + if(follow && it.docId in prevDocs) .03f else 0f
+        }.thenByDescending { it.signal }).distinctBy { it.chunkId }
         val hits=(if(comparing) (merged.distinctBy { it.docId }+merged).distinctBy { it.chunkId } else merged).take(24)
         val usable=hits.filter(::useful)
         val missing=if(comparing) names.filterKeys { d -> usable.none { it.docId==d } }.values
@@ -59,6 +59,7 @@ object Knowledge {
             val h=included.getOrNull((m.groupValues[2].toIntOrNull() ?: 0)-1)
             h==null || m.groupValues[1] !in h.text
         }) errors.add("引句与所标原文不符")
+        errors.addAll(ClaimChecks.warnings(answer,included))
         return if(errors.isEmpty()) "" else "\n\n⚠ 待核对 · "+errors.joinToString("、")
     }
 
@@ -77,7 +78,7 @@ object Knowledge {
                     .put("kb",h.kbName).put("kbId",h.kbId).put("docId",h.docId).put("doc",h.docName)
                     .put("page",h.page).put("location",h.location).put("version",h.version).put("chunk",h.chunkId)
                     .put("start",actual.position).put("end",actual.position+actual.text.length).put("quote",actual.text)
-                    .put("raw",h.text).put("candidates",found.rawCount).put("dense",h.dense.toDouble())
+                    .put("candidates",found.rawCount).put("dense",h.dense.toDouble())
                     .put("score",h.score.toDouble()).put("match",when {
                         h.signal==5 -> "已固定"; h.signal>=4 -> "原词"; h.keyword -> "关键词"; else -> "语义"
                     }).put("clip",when { !useful(h) -> "弱相关"; n==0 -> "未送入"; actual.text!=h.text -> "已截取"; else -> "" }))
@@ -87,11 +88,14 @@ object Knowledge {
 
     fun stale(db: Db,r: JSONObject): String {
         val doc=db.docById(r.optLong("docId")) ?: return "来源已删除"
-        val ed=Library.editions(db,doc.kbId)[doc.id] ?: return "待复核"
+        val ed=Library.edition(db,doc.id) ?: return "待复核"
         val label=ed.version+if(ed.date.isBlank()) "" else " · "+ed.date
         return when {
             ed.archived -> "历史版本 · 待复核"
             r.optString("version")!=label || doc.status!="ready" -> "版本待复核"
+            r.optLong("chunk")>0 && !db.readableDatabase.rawQuery(
+                "SELECT 1 FROM chunk WHERE id=? AND doc_id=?",arrayOf(r.optLong("chunk").toString(),doc.id.toString())
+            ).use { it.moveToFirst() } -> "原文已重建 · 待复核"
             else -> ""
         }
     }

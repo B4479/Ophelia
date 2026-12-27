@@ -16,7 +16,6 @@ import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Extension
-import androidx.compose.material.icons.filled.Source
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -55,7 +54,6 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
     var progress by remember { mutableStateOf<Map<String, Pair<Float, String>>>(emptyMap()) }
     var showAddCloud by remember { mutableStateOf(false) }
     var editCloud by remember { mutableStateOf<CloudModel?>(null) }
-    var showSources by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<Pair<CloudModel?, Catalog.Model?>?>(null) }
     var tick by remember { mutableStateOf(0) }   // 刷新已安装状态
     val scope = rememberCoroutineScope()
@@ -90,6 +88,10 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
             else -> ModelPrefs.setSel(db, ModelPrefs.KEY_EMBED, value)
         }
         ModelPrefs.syncLegacy(db, selChat, selVision)
+        if(ModelPrefs.isCloud(value)) {
+            val switched=type
+            scope.launch(Dispatchers.IO) { ModelMemory.release(switched) }
+        }
     }
 
     Scaffold(
@@ -100,11 +102,6 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回", tint = AppColors.text)
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { showSources = true }) {
-                        Icon(Icons.Filled.Source, "下载源管理", tint = AppColors.accent)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = AppColors.bg, titleContentColor = AppColors.text)
@@ -182,12 +179,16 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                 }
 
                 item { Spacer(Modifier.height(6.dp)) }
-                item { SectionTitle("其它模型（下载源）") }
+                item {
+                    val free=remember(tick) { android.os.StatFs(context.filesDir.path).availableBytes/1048576 }
+                    SectionTitle("本地模型 · 可用空间 $free MiB")
+                }
 
                 items(Catalog.byType(type)) { m ->
                     val installed = Catalog.isInstalled(context, m)
                     val busy = installing.contains(m.id)
                     val sel = currentSel() == "local:${m.id}"
+                    val missing=if(installed) 0L else (Catalog.remaining(context,m)+1048575)/1048576
                     ModelRow(
                         icon = {
                             Image(
@@ -199,7 +200,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                         },
                         name = m.name,
                         desc = m.desc,
-                        source = if (m.builtin) "内置" else "${m.source} · ${m.sizeLabel}",
+                        source = if (m.builtin) "内置" else "${m.source} · ${m.sizeLabel}"+if(missing>0) " · 待下载 $missing MiB" else "",
                         selected = sel,
                         actions = {
                             when {
@@ -212,12 +213,12 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                             color = AppColors.accent
                                         )
                                         Text(p?.second ?: "下载中…", color = AppColors.muted, fontSize = 9.sp)
+                                        TextButton(onClick={downloads[m.id]?.cancel()}) { Text("暂停") }
                                     }
                                 }
                                 !installed -> {
-                                val parts=listOfNotNull(Catalog.file(context,m),Catalog.mmprojFile(context,m))
-                                    .map { java.io.File(it.path+".part") }.filter { it.exists() }
-                                if(parts.isNotEmpty()) TextButton(onClick={ parts.forEach { it.delete() };tick++ }) { Text("清理临时文件") }
+                                    if(Catalog.files(context,m).any { it.exists() || java.io.File(it.path+".part").exists() })
+                                        IconButton(onClick={confirmDelete=null to m}) { Icon(Icons.Filled.Delete,"清理未完成的模型") }
                                     Button(enabled = !offline,
                                         onClick = {
                                             val cancel = StreamCanceller()
@@ -233,7 +234,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                                 installing = installing - m.id
                                                 progress = progress - m.id
                                                 if (r.isFailure) {
-                                            android.widget.Toast.makeText(context,"下载失败，可重试 · "+r.exceptionOrNull()?.message,android.widget.Toast.LENGTH_LONG).show()
+                                            android.widget.Toast.makeText(context,if(cancel.cancelled) "已暂停，可续传" else "下载失败，可重试 · "+r.exceptionOrNull()?.message,android.widget.Toast.LENGTH_LONG).show()
                                             tick++
                                                     db.log("model_download_failed", null, m.id)
                                                 } else {
@@ -247,7 +248,12 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                                     ) { Text("下载", fontSize = 12.sp) }
                                 }
-                                sel -> Chip("使用中", AppColors.accent)
+                                sel -> {
+                                    Chip("使用中", AppColors.accent)
+                                    if(!m.builtin) IconButton(onClick={confirmDelete=null to m}) {
+                                        Icon(Icons.Filled.Delete,"停用并卸载",tint=AppColors.muted)
+                                    }
+                                }
                                 else -> {
                                     TextButton(onClick = { applySelection("local:${m.id}") }) { Text("使用", fontSize = 12.sp) }
                                     if (!m.builtin) {
@@ -295,10 +301,6 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
         )
     }
 
-    if (showSources) {
-        ModelSourcesScreen(db) { showSources = false }
-    }
-
     confirmDelete?.let { (cloud, local) ->
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
@@ -309,7 +311,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
             text = {
                 Text(
                     if (cloud != null) "删除「${cloud.name}」的云端配置？"
-                    else "卸载「${local?.name}」？已下载的文件会删除，需重新下载。"
+                    else "卸载「${local?.name}」？将停用此模型并清理已下载的组件和临时文件，原文搜索不受影响。"
                 )
             },
             confirmButton = {
@@ -323,7 +325,12 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
                         }
                     } else if (local != null) {
                         scope.launch {
-                            withContext(Dispatchers.IO) { Catalog.delete(context, local) }
+                            val removed=withContext(Dispatchers.IO) { Catalog.delete(context, local) }
+                            if(removed) {
+                                ModelPrefs.deactivated(db,local)
+                                selChat=ModelPrefs.chatSel(db)
+                                selVision=ModelPrefs.visionSel(db)
+                            } else android.widget.Toast.makeText(context,"部分文件未能清理，请稍后重试",android.widget.Toast.LENGTH_LONG).show()
                             tick++
                         }
                     }

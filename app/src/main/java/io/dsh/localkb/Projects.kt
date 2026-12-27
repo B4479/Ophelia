@@ -53,12 +53,23 @@ object Projects {
         r.optString("location").ifBlank { "第${r.optInt("page")}${r.optString("unit","页")}" })
         .filter { it.isNotBlank() }.joinToString(" · ")
 
-    fun save(db:Db,row:ChatRow,m:MessageRow,refs:List<JSONObject>) {
+    fun evidence(json:String?)=Knowledge.references(json).filter { it.optBoolean("used") || it.optBoolean("picked") }
+    fun save(db:Db,row:ChatRow,m:MessageRow,refs:List<JSONObject>,picked:Set<Long> = emptySet()) {
         val question=db.questionForReply(row.id,m.id)?.content.orEmpty()
         val body="## $question\n\n"+m.content
-        val owner=refs.firstOrNull { it.optBoolean("used") } ?: refs.first()
+        val chosen=refs.filter { it.optBoolean("used") || it.optLong("chunk") in picked }
+            .sortedByDescending { it.optBoolean("used") }
+        require(chosen.isNotEmpty()) { "请先选择要收藏的原文" }
+        val owner=chosen.first().optLong("kbId")
+        val entries=org.json.JSONArray()
+        chosen.forEach { ref ->
+            val r=JSONObject(ref.toString())
+            r.remove("raw")
+            if(!r.optBoolean("used")) r.put("picked",true)
+            entries.put(r)
+        }
         db.writableDatabase.execSQL("INSERT INTO project_note(kb_id,body,refs,created) VALUES(?,?,?,?)",
-            arrayOf(owner.optLong("kbId"),body,m.citations,System.currentTimeMillis()))
+            arrayOf(owner,body,entries.toString(),System.currentTimeMillis()))
     }
 
     fun notes(db:Db,kb:Long) =db.readableDatabase.rawQuery(
@@ -66,19 +77,50 @@ object Projects {
         buildList { while(it.moveToNext()) add(Triple(it.getLong(0),it.getString(1),it.getString(2))) }
     }
 
-    fun markdown(db:Db,kb:Long) = notes(db,kb).joinToString("\n\n---\n\n") { (_,body,json) ->
-        body+"\n\n"+Knowledge.references(json).joinToString("\n\n") { r ->
-            val n=r.optInt("n")
-            val status=Knowledge.stale(db,r)
-            val target="ophelia://source/${r.optLong("docId")}/${r.optInt("page")}"
-            "- ["+(if(n>0) "$n · " else "候选 · ")+sourceLabel(r)+"]($target) $status\n\n> "+
-                r.optString("quote").replace("\n","\n> ")
+    // Older backups contain unsent candidates. Always filter on read as well as write.
+    fun markdown(db:Db,kb:Long,allowed:Set<Long> = emptySet()):String {
+        val privateOwner=db.getSetting("private_$kb")=="1"
+        if(privateOwner && kb !in allowed) return ""
+        return notes(db,kb).mapNotNull { (_,body,json) ->
+            val refs=evidence(json)
+            if(refs.isEmpty() || refs.any { it.optBoolean("needsReview") } || refs.any { it.optLong("kbId")!=kb && it.optLong("kbId") !in allowed }) return@mapNotNull null
+            body+"\n\n"+refs.joinToString("\n\n") { r ->
+                val n=r.optInt("n")
+                val status=Knowledge.stale(db,r)
+                val target="ophelia://source/${r.optLong("docId")}/${r.optInt("page")}"
+                "- ["+(if(n>0) "$n · " else "手选 · ")+sourceLabel(r)+"]($target) $status\n\n> "+
+                    r.optString("quote").replace("\n","\n> ")
+            }
+        }.joinToString("\n\n---\n\n")
+    }
+
+    fun orphanNotes(db:Db)=db.readableDatabase.rawQuery(
+        "SELECT id,body FROM project_note WHERE kb_id NOT IN (SELECT id FROM kb) ORDER BY created DESC",null
+    ).use { c -> buildList { while(c.moveToNext()) add(c.getLong(0) to c.getString(1)) } }
+
+    private fun foreignNotes(db:Db,kb:Long)=db.readableDatabase.rawQuery(
+        "SELECT id,refs FROM project_note WHERE kb_id<>?",arrayOf(kb.toString())
+    ).use { c -> buildList {
+        while(c.moveToNext()) {
+            val refs=Knowledge.references(c.getString(1))
+            if(refs.any { it.optLong("kbId")==kb }) add(c.getLong(0) to refs)
+        }
+    } }
+    fun copies(db:Db,kb:Long)=foreignNotes(db,kb).size
+    fun removeCopies(db:Db,kb:Long) = db.transaction { sql ->
+        for((id,refs) in foreignNotes(db,kb)) {
+            val kept=refs.filterNot { it.optLong("kbId")==kb }
+            // Preserve authored text. Flag it for review before it can be exported again.
+            val removedCitation=refs.any { it.optLong("kbId")==kb && (it.optBoolean("used") || it.optBoolean("picked")) }
+            if(removedCitation) kept.forEach { it.put("needsReview",true) }
+            sql.execSQL("UPDATE project_note SET refs=? WHERE id=?",arrayOf(org.json.JSONArray(kept).toString(),id))
         }
     }
 
-    fun purge(db:Db,kb:Long) {
+    fun purge(db:Db,kb:Long,cleanCopies:Boolean=true) {
         Library.affected(db,kb).forEach { db.deleteChat(it.id) }
         db.writableDatabase.delete("project_note","kb_id=?",arrayOf(kb.toString()))
+        if(cleanCopies) removeCopies(db,kb)
     }
 
     /** Conservative, deterministic suggestions only. Never mutate the source or decide a winner. */

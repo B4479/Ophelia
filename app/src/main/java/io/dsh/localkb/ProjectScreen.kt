@@ -60,7 +60,7 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
             docs=rows.first
             editions=rows.second
             notes=withContext(Dispatchers.IO) {Projects.notes(db,kb.id)}
-            if(docs.none { it.status in listOf("queued","parsing","embedding","copying","paused") }) break
+            if(editions.values.none { it.rebuilding } && docs.none { it.status in listOf("queued","parsing","embedding","copying","paused") }) break
             kotlinx.coroutines.delay(1200)
         } while(true)
     }
@@ -80,14 +80,45 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
         val doc=recover
         if(uri!=null && doc!=null) task("恢复原件…") {
             ImportQueue.enqueue(context,db,kb.id,uri,queryName(context,uri),recover=doc.id)
-            "已重新登记"
+            if(doc.status=="ready") "已核验并补回原件，引用保持不变" else "已重新登记"
         }
     }
+    var exportDialog by remember { mutableStateOf(false) }
+    var exportAllowed by remember { mutableStateOf(emptySet<Long>()) }
+    var exportBody by remember { mutableStateOf("") }
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
-        if(uri!=null) task("导出中…") {
-            requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).bufferedWriter().use { it.write(Projects.markdown(db,kb.id)) }
+        val approved=exportBody
+        exportBody=""
+        if(uri!=null && approved.isNotBlank()) task("导出中…") {
+            requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).bufferedWriter().use { it.write(approved) }
             "Markdown 已保存"
         }
+    }
+    if(exportDialog) {
+        val refs=remember(notes) { notes.flatMap { Projects.evidence(it.third) } }
+        val groups=refs.groupBy { it.optLong("kbId") }
+        val eligible=notes.count { item ->
+            val r=Projects.evidence(item.third)
+            r.isNotEmpty() && r.none { it.optBoolean("needsReview") } && (!privateKb || kb.id in exportAllowed) &&
+                r.all { it.optLong("kbId")==kb.id || it.optLong("kbId") in exportAllowed }
+        }
+        AlertDialog(onDismissRequest={exportDialog=false},title={Text("确认导出范围")},
+            text={Column(Modifier.heightIn(max=380.dp).verticalScroll(rememberScrollState())) {
+                Text("将明文保存 $eligible / ${notes.size} 条问答和实引或手选原文。未授权、缺引用和删除引文待复核的笔记整条跳过。")
+                groups.forEach { (id,items) ->
+                    val label=items.first().optString("kb")+" · ${items.size} 条原文"
+                    if(id!=kb.id || privateKb) ToggleLine("允许导出 "+label,id in exportAllowed) {
+                        exportAllowed=if(it) exportAllowed+id else exportAllowed-id
+                    } else Text(label)
+                }
+                refs.take(5).forEach { Text("· "+it.optString("quote").take(65),fontSize=12.sp) }
+            }},
+            confirmButton={TextButton(enabled=eligible>0,onClick={
+                exportBody=Projects.markdown(db,kb.id,exportAllowed)
+                exportDialog=false
+                if(exportBody.isNotBlank()) export.launch(kb.name+".md")
+            }){Text("选择保存位置")}},
+            dismissButton={TextButton(onClick={exportDialog=false}){Text("取消")}})
     }
     androidx.activity.compose.BackHandler { if(!busy) back() }
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal=14.dp)) {
@@ -119,6 +150,16 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
                             TextButton(onClick={kind=format}) {Text((if(kind==format) "✓ " else "")+format.ifBlank { "全部类型" })}
                         }
                     }
+                    val outdated=docs.filter { d ->
+                        d.status=="ready" && editions[d.id]?.let { it.profile!=Library.PROFILE && !it.rebuilding }==true &&
+                            d.srcPath?.let { File(it).isFile }==true
+                    }
+                    if(outdated.isNotEmpty()) TextButton(enabled=!busy,onClick={
+                        task("提交重建任务…") {
+                            val done=outdated.count { runCatching { ImportQueue.retry(context,db,it) }.isSuccess }
+                            "已安排 $done / ${outdated.size} 份重建，完成前仍可查原文"
+                        }
+                    }) { Text("补建语义索引（${outdated.size}）") }
                     ToggleLine("显示历史版本",archived) {archived=it}
                     if(docs.isEmpty()) Text("导入后可以直接搜原文。支持 PDF、图片、Office 文档、电子书和纯文本。",color=AppColors.muted)
                 }
@@ -127,6 +168,7 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
                     (kind.isBlank() || d.kind==kind) && (archived || e?.archived!=true) && listOf(d.name,e?.version,e?.tags,e?.date).any { it?.contains(query,true)==true }
                 },key={it.id}) { d ->
                     val e=editions[d.id]
+                    val missing=d.srcPath?.let { File(it).isFile }!=true
                     val failed=d.status in listOf("empty","failed","paused")
                     val state=when(d.status) {
                         "ready" -> if(e?.archived==true) "历史版本" else "就绪"
@@ -142,17 +184,21 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
                         Column(Modifier.padding(12.dp)) {
                             Text(d.name+" · v"+e?.version,fontSize=16.sp)
                             Text("$state · ${d.pagesDone}/${d.pages} · ${d.chars} 字  ${e?.date.orEmpty()} ${e?.tags.orEmpty()}",fontSize=12.sp)
+                            if(d.status=="ready") Text(listOfNotNull(
+                                if(e?.rebuilding==true) "重建中，原索引可用" else if(e?.profile==Library.PROFILE) "语义索引就绪" else "仅关键词 · 建议重建",
+                                if(missing) "缺原件 · 可搜摘录" else null
+                            ).joinToString(" · "),fontSize=12.sp,color=if(missing) AppColors.warn else AppColors.muted)
                             if(!e?.problem.isNullOrBlank()) Text(e?.problem.orEmpty(),color=AppColors.warn)
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 if(d.pagesDone>0) TextButton(onClick={reader=d.id to 1}) {Text("原文")}
                                 if(d.status=="ready" && d.kind in listOf("csv","xlsx"))
                                     TextButton(onClick={calc=d}) {Text("列计算")}
                                 TextButton(onClick={editing=d}) {Text("版本与复核")}
-                                if(d.status=="ready" || failed) TextButton(enabled=!busy,onClick={
-                                    if(d.srcPath?.let {File(it).isFile}!=true && failed) {
+                                if(d.status=="ready" || failed) TextButton(enabled=!busy && e?.rebuilding!=true,onClick={
+                                    if(missing) {
                                         recover=d;relink.launch(arrayOf("*/*"))
                                     } else task("登记中…") {ImportQueue.retry(context,db,d);"已排队，完成后自动切换"}
-                                }) {Text(if(failed) "重试" else "重建")}
+                                }) {Text(if(missing) "补回原件" else if(failed) "重试" else "重建索引")}
                                 TextButton(enabled=!busy,onClick={removing=d}) {Text("删除",color=AppColors.danger)}
                             }
                         }
@@ -160,14 +206,17 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
                 }
             } else if(tab==1) {
                 item {
-                    TextButton(enabled=notes.isNotEmpty(),onClick={export.launch(kb.name+".md")}) { Text("导出 Markdown") }
+                    TextButton(enabled=notes.isNotEmpty(),onClick={exportAllowed=emptySet();exportDialog=true}) { Text("导出 Markdown") }
                     if(notes.isEmpty()) Text("打开问答的来源列表，点击「收藏问答和引文」。",color=AppColors.muted)
                 }
                 items(notes) { (id,body,json) ->
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp)) {
                             Text(body)
-                            Knowledge.references(json).forEach { r ->
+                            val citations=remember(json) { Projects.evidence(json) }
+                            if(citations.isEmpty() || citations.any { it.optBoolean("needsReview") })
+                                Text("引文缺失或已移除，仅保留本机正文，不参与导出",color=AppColors.warn)
+                            citations.forEach { r ->
                                 val stale=Knowledge.stale(db,r)
                                 TextButton(enabled=stale!="来源已删除",onClick={reader=r.optLong("docId") to r.optInt("page")}) {
                                     Text(Projects.sourceLabel(r)+" "+stale)
@@ -255,9 +304,9 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
                 OutlinedTextField(number,{number=it},label={Text("指定页或节")})
                 Row {
                     TextButton(enabled=page in 1..d.pagesDone,onClick={reader=d.id to page}) {Text("检查原文")}
-                    if(d.kind=="pdf") TextButton(enabled=page in 1..d.pagesDone && d.status=="ready",onClick={
+                    if(d.kind=="pdf") TextButton(enabled=page in 1..d.pagesDone && d.status=="ready" && editions[d.id]?.rebuilding!=true,onClick={
                         editing=null
-                        task("重新识别…") {ImportQueue.retry(context,db,d,page);"已安排 OCR，新版完成前仍使用原版"}
+                        task("重新识别…") {ImportQueue.retry(context,db,d,page);"已安排 OCR，重建完成前仍使用原索引"}
                     }) {Text("重跑此页 OCR")}
                 }
                 Text(checks.joinToString("\n"),fontSize=12.sp)

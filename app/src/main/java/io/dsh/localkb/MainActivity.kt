@@ -45,6 +45,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
+import androidx.lifecycle.lifecycleScope
 import kotlin.math.roundToInt
 
 private val Bg: Color get() = AppColors.bg
@@ -53,6 +54,19 @@ private val Accent: Color get() = AppColors.accent
 private val Muted: Color get() = AppColors.muted
 
 class MainActivity : ComponentActivity() {
+    private var releaseModels:Job?=null
+    override fun onStart() {
+        super.onStart()
+        releaseModels?.cancel()
+    }
+    override fun onStop() {
+        super.onStop()
+        if(!isChangingConfigurations) releaseModels=lifecycleScope.launch(Dispatchers.IO) {
+            if(!isFinishing) delay(60000)
+            ModelMemory.release()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Android 15+ 强制 edge-to-edge：adjustResize 不再生效，必须自己处理 IME insets
@@ -180,9 +194,24 @@ private fun HomeScreen(db: Db, onOpenChat: (Long?)->Unit, start:(List<Long>,Stri
     var recent by remember { mutableStateOf(emptyList<ChatRow>()) }
     var action by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf(emptySet<Long>()) }
+    var cleanCopies by remember { mutableStateOf(true) }
+    var orphanRows by remember { mutableStateOf(emptyList<Pair<Long,String>>()) }
+    var showOrphans by remember { mutableStateOf(false) }
+    if(showOrphans) AlertDialog(onDismissRequest={showOrphans=false},title={Text("已删除库的保留笔记")},
+        text={LazyColumn(Modifier.heightIn(max=400.dp)) {
+            items(orphanRows,key={it.first}) { (id,body) ->
+                Text(body)
+                TextButton(onClick={
+                    db.writableDatabase.delete("project_note","id=?",arrayOf(id.toString()))
+                    orphanRows=orphanRows.filterNot { it.first==id }
+                    if(orphanRows.isEmpty()) showOrphans=false
+                }) { Text("移除此笔记") }
+            }
+        }},confirmButton={TextButton(onClick={showOrphans=false}) { Text("关闭") }})
     var purge by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         rows=fetchRows()
+        orphanRows=withContext(Dispatchers.IO) { Projects.orphanNotes(db) }
         recent=withContext(Dispatchers.IO) { db.listChats(MODE_WORK).filter { db.messageCount(it.id)>0 }.take(3) }
     }
     action?.let { mode ->
@@ -221,6 +250,9 @@ private fun HomeScreen(db: Db, onOpenChat: (Long?)->Unit, start:(List<Long>,Stri
             Actions { mode ->
                 if(rows.isEmpty()) showCreate=true else if(rows.size==1) start(listOf(rows.first().kb.id),mode)
                 else {selected=emptySet();action=mode}
+            }
+            if(orphanRows.isNotEmpty()) TextButton(onClick={showOrphans=true}) {
+                Text("管理已删库的保留笔记（${orphanRows.size}）")
             }
             if (rows.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -289,7 +321,7 @@ private fun HomeScreen(db: Db, onOpenChat: (Long?)->Unit, start:(List<Long>,Stri
                         supportingContent = { Text("删除该知识库及其全部文档", color = Muted, fontSize = 12.sp) },
                         modifier = Modifier.clickable {
                             actionKb = null
-                            purge=false;deleteKb = row
+                            purge=false;cleanCopies=true;deleteKb = row
                         }
                     )
                 }
@@ -401,6 +433,11 @@ private fun HomeScreen(db: Db, onOpenChat: (Long?)->Unit, start:(List<Long>,Stri
             title = { Text("删除知识库") },
             text = {
                 Column {
+                val copies=remember(row.kb.id) { Projects.copies(db,row.kb.id) }
+                if(copies>0) {
+                    ToggleLine("移除其他笔记中的本库引文（$copies 条笔记）",cleanCopies) { cleanCopies=it }
+                    Text("其他库保留问答正文，可能仍包含本库信息。",fontSize=12.sp)
+                }
                 ToggleLine("同时删除关联任务全文和本库笔记",purge) {purge=it}
                 Text(
                     "将删除《${row.kb.name}》及 ${row.docs} 个文档，影响 ${Library.affected(db,row.kb.id).size} 个关联任务。历史引用会标记失效。",
@@ -414,10 +451,12 @@ private fun HomeScreen(db: Db, onOpenChat: (Long?)->Unit, start:(List<Long>,Stri
                         withContext(Dispatchers.IO) {
                             // 1) 先取消该库所有后台导入，避免删除后继续写入
                             ImportQueue.cancelAllForKb(context, db, row.kb.id)
-                            if(purge) Projects.purge(db,row.kb.id)
+                            if(purge) Projects.purge(db,row.kb.id,cleanCopies)
+                            else if(cleanCopies) Projects.removeCopies(db,row.kb.id)
                             db.deleteKb(row.kb.id)
                         }
                         deleteKb = null
+                        orphanRows=withContext(Dispatchers.IO) { Projects.orphanNotes(db) }
                         rows = fetchRows()
                     }
                 }) { Text("确认删除", color = AppColors.danger) }

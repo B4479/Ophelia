@@ -16,15 +16,17 @@ object ContextBuilder {
     fun excerpt(hit: Hit,query: String,limit: Int): Hit {
         val text=hit.text
         if(text.length<=limit) return hit
-        val terms=Hybrid.tokenize(query).distinct()
-        val center=terms.mapNotNull { t -> text.indexOf(t,ignoreCase=true).takeIf { it>=0 }?.let { it to t.length } }
-            .maxByOrNull { it.second }?.first ?: 0
+        val focus=Hybrid.focus(text,query)
+        val center=focus?.first ?: 0
+        if(focus!=null && focus.last-center+1>limit) return hit.copy(text="")
         var start=(center-limit/3).coerceIn(0,text.length-limit)
         val stop=text.lastIndexOfAny(charArrayOf('。','\n','！','？'),center-1)
         if(stop>=0 && center-stop<limit/2) start=(stop+1).coerceAtMost(text.length-limit)
+        if(focus!=null) start=maxOf(start,focus.last-limit+1).coerceAtMost(center)
         if(start>0 && text[start].isLowSurrogate()) start--
         var end=(start+limit).coerceAtMost(text.length)
         if(text[end-1].isHighSurrogate()) end--
+        if(focus!=null && (focus.first<start || focus.last>=end)) return hit.copy(text="")
         return hit.copy(text=text.substring(start,end),position=hit.position+start)
     }
 

@@ -156,9 +156,12 @@ fun EvidenceDeck(db:Db,row:ChatRow,json:String?,message:MessageRow?,busy:Boolean
     var show by remember { mutableStateOf<JSONObject?>(null) }
     var debug by remember { mutableStateOf(false) }
     var filter by remember { mutableIntStateOf(0) }
+    var picked by remember(json) { mutableStateOf(emptySet<Long>()) }
     val count=refs.count { it.optBoolean("used") }
     val sent=refs.count { it.optBoolean("sent") }
-    val statuses=remember(json) { refs.associateWith { Knowledge.stale(db,it) } }
+    val statuses by produceState<Map<JSONObject,String>>(emptyMap(),json) {
+        value=withContext(Dispatchers.IO) { refs.associateWith { Knowledge.stale(db,it) } }
+    }
     val sorted=refs.sortedBy { if(it.optInt("n")>0) it.optInt("n") else Int.MAX_VALUE }
     if(statuses.any { it.value.isNotEmpty() }) Text("有来源已删除或版本待复核",color=AppColors.warn,fontSize=12.sp)
     TextButton(onClick={expanded=!expanded}) {
@@ -180,6 +183,11 @@ fun EvidenceDeck(db:Db,row:ChatRow,json:String?,message:MessageRow?,busy:Boolean
                 Column(Modifier.padding(10.dp)) {
                     Text((if(num>0) "[$num] " else "")+Projects.sourceLabel(r)+" · "+r.optString("match"),fontSize=12.sp,color=AppColors.accent)
                     if(status.isNotBlank()) Text(status,color=AppColors.warn)
+                    if(r.optBoolean("used") && message!=null) {
+                        val claim=message.content.split(Regex("[。！？；\n]")).firstOrNull { "[$num]" in it }
+                        if(claim!=null) Text("回答 · "+claim.take(160),fontSize=13.sp,color=AppColors.accent)
+                        Text("原文",fontSize=11.sp)
+                    }
                     Text(if(filter==0) r.optString("raw",r.optString("quote")) else r.optString("quote"),maxLines=6,fontSize=13.sp)
                     if(debug) Text("${r.optString("clip")}  语义 ${r.optString("dense")} · 融合 ${r.optString("score")}",fontSize=11.sp)
                     if(!busy && chunk!=0L && status!="来源已删除") Row {
@@ -194,15 +202,22 @@ fun EvidenceDeck(db:Db,row:ChatRow,json:String?,message:MessageRow?,busy:Boolean
                                 notice("已更新，下次查询或重答生效")
                             }) { Text((if(chunk in ids) "取消" else "")+label) }
                         }
+                        if(!r.optBoolean("used") && message!=null) TextButton(onClick={
+                            picked=if(chunk in picked) picked-chunk else picked+chunk
+                        }) { Text(if(chunk in picked) "✓ 已选" else "选入笔记") }
                         TextButton(onClick={show=r}) { Text("定位") }
                     }
                 }
             }
         }
         if(message!=null && message.state=="complete") TextButton(onClick={
-            Projects.save(db,row,message,refs)
-            notice("已保存到来源库的项目笔记")
-        }) { Text("收藏问答和引文") }
+            if(count==0 && picked.isEmpty()) notice("请在原文下点「选入笔记」")
+            else {
+                Projects.save(db,row,message,refs,picked)
+                notice("已收藏正文及 ${count+picked.size} 条引文")
+                picked=emptySet()
+            }
+        }) { Text("收藏问答和引文（${count+picked.size}）") }
     }
     show?.let { r -> SourceReader(db,r.optLong("docId"),r.optInt("page"),r.optString("quote"),r.optInt("start")) { show=null } }
 }

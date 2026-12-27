@@ -75,6 +75,7 @@ data class MessageRow(
     val detached: Boolean = false,
     val scopeKey: String = "",
     val state: String = "complete",
+    val deviceOnly: Boolean = false,
 )
 
 data class DebugLogRow(
@@ -179,7 +180,7 @@ const val MODE_ALWAYS = "always"
 const val MODE_KEYWORD = "keyword"
 const val MODE_VECTOR = "vector"
 
-class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 22) {
+class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 23) {
 
     internal val base = context.applicationContext.filesDir
     private val attachmentRoot = java.io.File(base, "attachments").canonicalFile
@@ -374,6 +375,8 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_memory_chat ON turn_memory(chat_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chunk_doc_page ON chunk(doc_id,page)")
         db.execSQL("INSERT OR IGNORE INTO chat_lore(chat_id,book_id) SELECT id,lorebook_id FROM chat WHERE lorebook_id IS NOT NULL")
+        // v22 and earlier cannot prove whether a message originated offline.
+        ensureColumn(db, "message", "device_only", "INTEGER NOT NULL DEFAULT 1")
         ensureColumn(db, "message", "scope_key", "TEXT NOT NULL DEFAULT ''")
         ensureColumn(db, "message", "state", "TEXT NOT NULL DEFAULT 'complete'")
         ensureColumn(db, "chunk", "position", "INTEGER NOT NULL DEFAULT 0")
@@ -855,7 +858,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             database.delete("chat_lore", "chat_id=?", arrayOf(id.toString()))
             database.delete("turn_memory", "chat_id=?", arrayOf(id.toString()))
             database.delete("setting", "k=?", arrayOf("gen_chat_$id"))
-            for (key in listOf("scope_epoch_", "documents_", "mode_", "local_task_", "carry_", "pins_", "exclude_", "compare_"))
+            for (key in listOf("scope_epoch_", "documents_", "mode_", "local_task_", "carry_", "pins_", "exclude_", "compare_", "draft_private_"))
                 database.delete("setting", "k=?", arrayOf(key + id))
             database.delete("setting","k=?",arrayOf("draft_$id"))
             database.delete("chat", "id=?", arrayOf(id.toString()))
@@ -876,6 +879,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         attachments: String? = null,
         scopeKey: String = "",
         state: String = "complete",
+        deviceOnly: Boolean = false,
     ): Long {
         val cv = ContentValues().apply {
             put("chat_id", chatId)
@@ -886,6 +890,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             put("model", model)
             put("citations", citations)
             put("attachments", attachments)
+            put("device_only", if(deviceOnly || AppNetwork.offline(this@Db)) 1 else 0)
             put("scope_key", scopeKey)
             put("state", state)
         }
@@ -899,12 +904,13 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         val cv = ContentValues().apply {
             put("content", content)
             put("edited", 1)
+            if(AppNetwork.offline(this@Db)) put("device_only",1)
             putNull("citations")
         }
         writableDatabase.update("message", cv, "id=?", arrayOf(id.toString()))
     }
 
-    private val messageFields = "id,chat_id,role,content,created_at,parent_id,model,edited,citations,attachments,detached,scope_key,state"
+    private val messageFields = "id,chat_id,role,content,created_at,parent_id,model,edited,citations,attachments,detached,scope_key,state,device_only"
 
     private fun queryMessages(sql: String, vararg args: Any): List<MessageRow> =
         readableDatabase.rawQuery(sql, args.map { it.toString() }.toTypedArray()).use { c ->
@@ -912,13 +918,17 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
                 while (c.moveToNext()) add(MessageRow(
                     c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getLong(4),
                     if (c.isNull(5)) null else c.getLong(5), c.getString(6), c.getInt(7) == 1,
-                    c.getString(8), c.getString(9), c.getInt(10) == 1, c.getString(11), c.getString(12)
+                    c.getString(8), c.getString(9), c.getInt(10) == 1, c.getString(11), c.getString(12), c.getInt(13)!=0
                 ))
             }
         }
 
     private fun messageById(id: Long) = queryMessages(
         "SELECT $messageFields FROM message WHERE id=? AND deleted=0", id).singleOrNull()
+
+    fun hasPrivateHistory(chat:Long) = readableDatabase.rawQuery(
+        "SELECT 1 FROM message WHERE chat_id=? AND device_only<>0 LIMIT 1",
+        arrayOf(chat.toString())).use { it.moveToFirst() }
 
     fun questionForReply(chatId: Long, replyId: Long): MessageRow? = queryMessages(
         """SELECT $messageFields FROM message WHERE chat_id=? AND deleted=0 AND role='user'
@@ -963,7 +973,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     }
 
     private fun attachmentRows(chatId: Long) = queryMessages(
-        "SELECT id,chat_id,role,'',created_at,NULL,NULL,0,NULL,attachments,0,'','complete' FROM message " +
+        "SELECT id,chat_id,role,'',created_at,NULL,NULL,0,NULL,attachments,0,'','complete',device_only FROM message " +
             "WHERE chat_id=? AND attachments IS NOT NULL", chatId)
 
     private fun cleanDeletedAttachments(rows: List<MessageRow>) {
@@ -1115,6 +1125,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
                     put("citations", m.citations)
                     put("attachments", m.attachments)
                     put("detached", if (m.detached) 1 else 0)
+                    put("device_only", if(m.deviceOnly) 1 else 0)
                     put("scope_key", m.scopeKey)
                     put("state", m.state)
                 }
@@ -1225,7 +1236,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     fun listDocs(kbId: Long): List<DocItem> {
         val out = ArrayList<DocItem>()
         readableDatabase.rawQuery(
-            "SELECT id,kb_id,name,pages,chars,status,created_at,src_path,pages_done,kind FROM doc WHERE kb_id=? ORDER BY id DESC",
+            "SELECT id,kb_id,name,pages,chars,status,created_at,src_path,pages_done,kind FROM doc WHERE kb_id=? AND id NOT IN (SELECT stage FROM index_rebuild) ORDER BY id DESC",
             arrayOf(kbId.toString())
         ).use { c ->
             while (c.moveToNext()) out.add(
@@ -1259,6 +1270,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
     fun deleteDoc(id: Long) {
         val row = docById(id) ?: return
         transaction { sql ->
+            Rebuild.discardFor(sql,id)
             sql.delete("chunk", "doc_id=?", arrayOf(id.toString()))
             sql.delete("doc", "id=?", arrayOf(id.toString()))
         }
@@ -1355,7 +1367,8 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         val values = ContentValues().apply { put("status", status) }
         if (sql.update("doc", values, "id=? AND import_generation=?", arrayOf(docId.toString(), generation.toString())) == 1) {
             sql.execSQL("UPDATE library_doc SET problem=? WHERE id=?", arrayOf(reason.take(180), docId))
-            if (status == "ready") Library.activate(sql, docId)
+            val staged=Rebuild.finish(sql,docId,status,reason)
+            if(!staged && status=="ready") Library.activate(sql,docId)
         }
     }
 

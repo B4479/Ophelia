@@ -53,6 +53,7 @@ fun SettingsScreen(db: Db, tts: TtsPlayer, onBack: () -> Unit, initialPage: Stri
 
     when (page) {
         "voice" -> VoiceSettingsScreen(db, tts) { page = "root" }
+        "sources" -> ModelSourcesScreen(db) { page = "root" }
         "model" -> ModelCenterScreen(db) { page = "root" }
         "characters" -> CharacterScreen(db, tts) { page = "root" }
         "profile" -> ProfileScreen(db) { page = "root" }
@@ -106,7 +107,7 @@ private fun SettingsHome(db: Db, tts: TtsPlayer, onBack: () -> Unit, onOpen: (St
             Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("本地离线模式", color = AppColors.text, fontWeight = FontWeight.SemiBold)
-                    Text(if (offline) "仅使用已安装的本地模型，关闭后恢复原选择" else "开启后阻止云端聊天、识图、摘要和下载",
+                    Text(if (offline) "关闭后恢复原模型。离线期间的消息和附件继续留在本机。" else "开启后阻止云端聊天、识图、摘要和下载",
                         color = AppColors.muted, fontSize = 12.sp)
                 }
                 Switch(checked = offline, onCheckedChange = { AppNetwork.setOffline(db, it); offline = it })
@@ -164,10 +165,9 @@ private fun SettingsHome(db: Db, tts: TtsPlayer, onBack: () -> Unit, onOpen: (St
                 onClick = { onOpen("logs") }
             )
 
-            Spacer(Modifier.height(28.dp))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("更多模块陆续加入…", color = AppColors.muted, fontSize = 12.sp)
-            }
+            Spacer(Modifier.height(10.dp))
+            ModuleRow(icon=Icons.Filled.Tune,title="高级 · 下载地址收藏",
+                subtitle="仅保存地址供参考，不会安装模型",onClick={onOpen("sources")})
         }
     }
 }
@@ -335,10 +335,10 @@ private fun GlobalGenParamsScreen(db: Db, onBack: () -> Unit) {
                 color = AppColors.muted, fontSize = 11.sp
             )
             Spacer(Modifier.height(10.dp))
-            SliderRow("温度", p.temperature.toFloat(), 0f..1.5f, String.format("%.2f", p.temperature)) {
+            SliderRow("温度", p.temperature.toFloat(), 0f..1.5f, String.format(java.util.Locale.ROOT,"%.2f", p.temperature)) {
                 save(p.copy(temperature = it.toDouble()))
             }
-            SliderRow("top_p", p.topP.toFloat(), 0.1f..1f, String.format("%.2f", p.topP)) {
+            SliderRow("top_p", p.topP.toFloat(), 0.1f..1f, String.format(java.util.Locale.ROOT,"%.2f", p.topP)) {
                 save(p.copy(topP = it.toDouble()))
             }
             SliderRow("top_k", p.topK.toFloat(), 0f..100f, "${p.topK}") {
@@ -348,7 +348,7 @@ private fun GlobalGenParamsScreen(db: Db, onBack: () -> Unit) {
             SliderRow("最大输出", p.maxTokens.toFloat(), 64f..2048f, "${p.maxTokens}") {
                 save(p.copy(maxTokens = (it / 16).toInt() * 16))
             }
-            SliderRow("重复惩罚", p.repPenalty.toFloat(), 1f..1.5f, String.format("%.2f", p.repPenalty)) {
+            SliderRow("重复惩罚", p.repPenalty.toFloat(), 1f..1.5f, String.format(java.util.Locale.ROOT,"%.2f", p.repPenalty)) {
                 save(p.copy(repPenalty = it.toDouble()))
             }
             Spacer(Modifier.height(8.dp))

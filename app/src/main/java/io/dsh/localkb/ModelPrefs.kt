@@ -24,7 +24,7 @@ object ModelPrefs {
     private fun active(db: Db, key: String, fallback: String): String {
         val selected = sel(db, key, fallback)
         if (!isCloud(selected) || !AppNetwork.offline(db)) return selected
-        return sel(db, key + "_local", fallback).takeIf { localModel(it) != null } ?: fallback
+        return sel(db, key + "_local", fallback).takeIf { it=="disabled" || localModel(it) != null } ?: fallback
     }
 
     fun forTask(db:Db,privateTask:Boolean,vision:Boolean):String {
@@ -37,6 +37,14 @@ object ModelPrefs {
     fun chatSel(db: Db) = active(db, KEY_CHAT, DEFAULT_CHAT)
     fun visionSel(db: Db) = active(db, KEY_VISION, DEFAULT_VISION)
     fun embedSel(db: Db): String = sel(db, KEY_EMBED, DEFAULT_EMBED)
+
+    fun deactivated(db:Db,m:Catalog.Model) {
+        val key=if(m.type==Catalog.TYPE_VISION) KEY_VISION else KEY_CHAT
+        val fallback=if(key==KEY_CHAT) DEFAULT_CHAT else DEFAULT_VISION
+        for(k in listOf(key,key+"_local")) {
+            if(sel(db,k,fallback)=="local:${m.id}") db.setSetting(k,"disabled")
+        }
+    }
 
     fun isCloud(sel: String) = sel.startsWith("cloud:")
 
@@ -52,7 +60,7 @@ object ModelPrefs {
     data class Choice(val selection: String, val endpoint: String, val model: String)
     fun resolveChat(db: Db, selection: String, choice: Choice? = null): CloudModel? {
         if (!isCloud(selection)) {
-            require(localModel(selection)?.type == Catalog.TYPE_CHAT) { "本地聊天模型无效" }
+            require(localModel(selection)?.type == Catalog.TYPE_CHAT) { "请在模型中心安装并选择本地对话模型，或直接使用搜原文" }
             return null
         }
         check(!AppNetwork.offline(db)) { "本地离线模式已开启" }

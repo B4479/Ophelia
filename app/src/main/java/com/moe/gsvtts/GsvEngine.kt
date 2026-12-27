@@ -175,16 +175,16 @@ class GsvEngine(
                 "ref_bert" to refBertT, "text_bert" to textBertT, "ssl_content" to sslT
             )
         ).also { owned.add(it) }
-        var x = encOut.get("x").orElseThrow() as OnnxTensor
-        var prompts = encOut.get("prompts").orElseThrow() as OnnxTensor
+        var x = encOut.get("x").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
+        var prompts = encOut.get("prompts").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
 
         var res = firstStage!!.run(mapOf("x" to x, "prompts" to prompts)).also { owned.add(it) }
-        var y = res.get("y").orElseThrow() as OnnxTensor
-        var yEmb = res.get("y_emb").orElseThrow() as OnnxTensor
+        var y = res.get("y").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
+        var yEmb = res.get("y_emb").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
         val kv = arrayOfNulls<OnnxTensor>(N_LAYERS * 2)
         for (l in 0 until N_LAYERS) {
-            kv[l * 2] = res.get("present_k_layer_$l").orElseThrow() as OnnxTensor
-            kv[l * 2 + 1] = res.get("present_v_layer_$l").orElseThrow() as OnnxTensor
+            kv[l * 2] = res.get("present_k_layer_$l").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
+            kv[l * 2 + 1] = res.get("present_v_layer_$l").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
         }
         var prev: OrtSession.Result? = res
         var steps = 0
@@ -198,8 +198,8 @@ class GsvEngine(
                 feed["past_v_layer_$l"] = kv[l * 2 + 1]!!
             }
             res = stageDecoder!!.run(feed).also { owned.add(it) }
-            val newY = res.get("y").orElseThrow() as OnnxTensor
-            val newEmb = res.get("y_emb").orElseThrow() as OnnxTensor
+            val newY = res.get("y").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
+            val newEmb = res.get("y_emb").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
             val stopT = res.get("stop_condition_tensor").orElse(null) as? OnnxTensor
             stop = when (val v = stopT?.value) {
                 is Boolean -> v
@@ -209,8 +209,8 @@ class GsvEngine(
             y = newY
             yEmb = newEmb
             for (l in 0 until N_LAYERS) {
-                kv[l * 2] = res.get("present_k_layer_$l").orElseThrow() as OnnxTensor
-                kv[l * 2 + 1] = res.get("present_v_layer_$l").orElseThrow() as OnnxTensor
+                kv[l * 2] = res.get("present_k_layer_$l").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
+                kv[l * 2 + 1] = res.get("present_v_layer_$l").orElseThrow { IllegalStateException("语音模型缺少输出，请检查音色包") } as OnnxTensor
             }
             prev?.let { release(it) }
             prev = res

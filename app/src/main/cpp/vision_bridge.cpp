@@ -100,10 +100,22 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_io_dsh_localkb_LocalVision_nativeDescribe(
         JNIEnv * env, jobject /*thiz*/, jlong handle,
         jbyteArray rgb, jint width, jint height,
-        jstring jprompt, jint maxTokens) {
+        jstring jprompt, jint maxTokens, jobject flag) {
+    auto fail = [&](const char *message) -> jstring {
+        if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), message);
+        return nullptr;
+    };
+    const jmethodID get = env->GetMethodID(env->GetObjectClass(flag), "get", "()Z");
+    auto cancelled = [&]() {
+        if (env->ExceptionCheck()) return true;
+        if (env->CallBooleanMethod(flag, get) == JNI_FALSE) return false;
+        env->ThrowNew(env->FindClass("java/util/concurrent/CancellationException"), "已停止识图");
+        return true;
+    };
+    if (cancelled()) return nullptr;
     auto * vctx = reinterpret_cast<vision_ctx *>(handle);
     if (vctx == nullptr || vctx->mctx == nullptr) {
-        return env->NewStringUTF("（本地视觉模型未加载）");
+        return fail("本地视觉模型未加载");
     }
 
     const jsize n = env->GetArrayLength(rgb);
@@ -113,7 +125,7 @@ Java_io_dsh_localkb_LocalVision_nativeDescribe(
     mtmd_bitmap * bitmap = mtmd_bitmap_init(
             static_cast<uint32_t>(width), static_cast<uint32_t>(height), pixels.data());
     if (bitmap == nullptr) {
-        return env->NewStringUTF("（图片转换失败）");
+        return fail("图片转换失败");
     }
 
     const std::string marker = mtmd_get_marker(vctx->mctx);
@@ -136,18 +148,18 @@ Java_io_dsh_localkb_LocalVision_nativeDescribe(
         LOGE("mtmd_tokenize failed: %d", tok_ret);
         mtmd_input_chunks_free(chunks);
         mtmd_bitmap_free(bitmap);
-        return env->NewStringUTF("（图片编码失败）");
+        return fail("图片编码失败");
     }
 
     llama_memory_clear(llama_get_memory(vctx->lctx), true);
     llama_pos n_past = 0;
-    const int32_t eval_ret = mtmd_helper_eval_chunks(
+    const int32_t eval_ret = cancelled() ? -1 : mtmd_helper_eval_chunks(
             vctx->mctx, vctx->lctx, chunks, 0, 0, 512, true, &n_past);
     if (eval_ret != 0) {
         LOGE("mtmd_helper_eval_chunks failed: %d", eval_ret);
         mtmd_input_chunks_free(chunks);
         mtmd_bitmap_free(bitmap);
-        return env->NewStringUTF("（图片理解失败）");
+        return fail("图片理解失败");
     }
 
     llama_sampler * smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
@@ -156,23 +168,32 @@ Java_io_dsh_localkb_LocalVision_nativeDescribe(
     std::string out;
     char piece[256];
     const int max_new = maxTokens > 0 ? maxTokens : 256;
+    bool complete=false, failed=false;
     for (int i = 0; i < max_new; ++i) {
+        if (cancelled()) break;
         const llama_token tok = llama_sampler_sample(smpl, vctx->lctx, -1);
-        if (llama_vocab_is_eog(vctx->vocab, tok)) break;
+        if (llama_vocab_is_eog(vctx->vocab, tok)) { complete=true; break; }
         const int len = llama_token_to_piece(vctx->vocab, tok, piece, sizeof(piece), 0, true);
+        if (len < 0) { failed=true; break; }
         if (len > 0) {
             out.append(piece, len);
             if (out.find("<|im_end|>") != std::string::npos ||
-                out.find("<|endoftext|>") != std::string::npos) break;
+                out.find("<|endoftext|>") != std::string::npos) { complete=true; break; }
         }
         llama_batch batch = llama_batch_get_one(const_cast<llama_token *>(&tok), 1);
-        if (llama_decode(vctx->lctx, batch) != 0) break;
+        if (llama_decode(vctx->lctx, batch) != 0) { failed=true; break; }
     }
 
     llama_sampler_free(smpl);
     mtmd_input_chunks_free(chunks);
     mtmd_bitmap_free(bitmap);
 
+    if (env->ExceptionCheck()) return nullptr;
+    if (failed) return fail("图片解码失败");
+    if (!complete) {
+        env->ThrowNew(env->FindClass("io/dsh/localkb/OutputLimitException"),"图片描述超出长度，请裁剪图片重试");
+        return nullptr;
+    }
     // 去掉模型可能带出的特殊标记
     for (const char * marker : {"<|im_end|>", "<|endoftext|>", "<|im_start|>"}) {
         size_t pos;

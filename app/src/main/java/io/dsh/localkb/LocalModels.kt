@@ -40,6 +40,15 @@ object LocalModels {
         if (canceller?.cancelled == true) throw java.util.concurrent.CancellationException()
         val dest = file(context, spec)
         val part = File(dest.parentFile, dest.name + ".part")
+        if(dest.isFile && spec.sizeBytes>0 && dest.length()==spec.sizeBytes && !spec.sha256.isNullOrBlank() &&
+            Catalog.sha256(dest).equals(spec.sha256,true)) {
+            onProgress(dest.length(),dest.length())
+            return@runCatching dest
+        }
+        val need=(spec.sizeBytes-part.length()).coerceAtLeast(0)
+        if(need>0) check(android.os.StatFs(dir(context).absolutePath).availableBytes.let { it==0L || it>=need }) {
+            "空间不足，还需 ${(need+1048575)/1048576} MiB"
+        }
 
         val client = AppNetwork.client()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -75,17 +84,9 @@ object LocalModels {
             val resuming = start > 0 && resp.code == 206 &&
                 (resp.header("Content-Range")?.substringAfter("bytes ")?.substringBefore("-")?.trim()?.toLongOrNull() == start)
 
-            if (start > 0 && !resuming) {
-                // 服务器忽略 Range（返回 200）或范围不符：清空临时文件，从 0 开始
+            if (start > 0 && !resuming && resp.code!=200) {
                 part.delete()
-                if (resp.code == 206) error("服务器返回了非预期范围")
-                val req2 = Request.Builder().url(spec.url).get().build()
-                val retry = client.newCall(req2)
-                canceller?.call = retry
-                retry.execute().use { r2 ->
-                    if (!r2.isSuccessful) error("HTTP ${r2.code}")
-                    writeBody(r2, part, 0L, canceller, onProgress)
-                }
+                error("服务器返回了非预期范围，请重试")
             } else {
                 writeBody(resp, part, if (resuming) start else 0L, canceller, onProgress)
             }

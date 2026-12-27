@@ -136,7 +136,7 @@ class RegressionTest {
         assertEquals("preserved", db.listKbs().single().name)
         val c = chat(); val id = db.addMessage(c, "user", "upgraded")
         assertEquals(id, db.historyTo(c, id).single().id)
-        assertEquals(22, db.readableDatabase.version)
+        assertEquals(23, db.readableDatabase.version)
         assertNotNull(db.chatRevision(c))
     }
     @Test fun ancestorTraversalExcludesSiblingAndFutureAndHandlesCycles() {
@@ -604,6 +604,27 @@ class RegressionTest {
         assertTrue(db.getSetting("llm_key").isNullOrEmpty())
     }
 
+    @Test fun semanticOnlyHitSurvivesBlobLengthFilter() {
+        val kb = db.createKb("dense-only")
+        val doc = db.addDoc(kb, "sample.txt", "text")
+        val gen = db.importGeneration(doc)!!
+        val vector = FloatArray(512).apply { this[0] = 1f }
+        val body = "气象预告"
+        assertTrue(db.commitImportPage(doc, gen, 1, 1, body.length,
+            listOf(Triple(1, body, vector)), body))
+        db.writableDatabase.execSQL("UPDATE library_doc SET profile=? WHERE id=?",
+            arrayOf(Library.PROFILE, doc))
+        db.importStatus(doc, gen, "ready")
+        val query = "天气预报"
+        assertTrue(Hybrid.search(db, kb, query, floatArrayOf()).isEmpty())
+        assertTrue(Hybrid.search(db, kb, query, floatArrayOf(1f)).isEmpty())
+        val hits = Hybrid.search(db, kb, query, vector)
+        assertEquals(1, hits.size)
+        assertEquals(doc, hits.single().docId)
+        assertEquals(1f, hits.single().dense, 0.0001f)
+        assertTrue(Knowledge.useful(hits.single()))
+    }
+
     /** Synthetic corpus. No inference or OCR engine is invoked here. */
     @Test fun sixtyAnnotatedRetrievalCases() {
         val a=db.createKb("current")
@@ -707,6 +728,12 @@ class RegressionTest {
         val row=db.chatById(db.createChat("work","test",null,a))!!
         val f=Knowledge.search(context,db,Library.resolve(db,row),"A-17",emptyList(),"") {floatArrayOf()}
         val input=ContextBuilder.question("A-17",f.usable)
+        AppNetwork.setOffline(db,true)
+        val old=db.addMessage(row.id,"user","OFFLINE_HISTORY",attachments="""[{"type":"file","text":"OFFLINE_FILE"}]""",
+            scopeKey=Library.resolve(db,row).key)
+        AppNetwork.setOffline(db,false)
+        val next=db.addMessage(row.id,"user","A-17",old,scopeKey=Library.resolve(db,row).key)
+        val history=ContextPolicy.pack(ContextPolicy.history(db,row,next,Library.resolve(db,row),true),2100)
         val received=java.util.concurrent.CompletableFuture<String>()
         java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1")).use { server ->
             val thread=kotlin.concurrent.thread(isDaemon=true) {
@@ -731,11 +758,12 @@ class RegressionTest {
             }
             val config=Llm.Config("http://127.0.0.1:${server.localPort}/v1","sample","fake")
             val pieces=StringBuilder()
-            val reply=Llm.chatStream(config,Knowledge.instruction("严格资料",false),emptyList(),input,{pieces.append(it)}).getOrThrow()
+            val reply=Llm.chatStream(config,Knowledge.instruction("严格资料",false),history,input,{pieces.append(it)}).getOrThrow()
             thread.join(5000)
             assertEquals("14 天（定制除外）[1]",reply)
             assertEquals(reply,pieces.toString())
             assertFalse("PRIVATE_MARKER" in received.get())
+            assertFalse("OFFLINE_" in received.get())
             assertTrue("可退 14 天" in received.get())
             assertTrue(Knowledge.references(Knowledge.refs(f,f.usable,reply)).single().getBoolean("used"))
         }

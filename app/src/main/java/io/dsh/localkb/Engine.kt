@@ -125,7 +125,7 @@ object Llm {
 
         val call = client.newCall(req)
         canceller?.let { it.call = call }
-        android.util.Log.i("LlmStream", "request url=$url model=${config.model}")
+        var finished=false
         val sb = StringBuilder()
         call.execute().use { resp ->
             android.util.Log.i("LlmStream", "http=${resp.code} ct=${resp.header("Content-Type")}")
@@ -141,11 +141,16 @@ object Llm {
                     if (line.isEmpty() || !line.startsWith("data:")) continue
                     val payload = line.removePrefix("data:").trim()
                     if (payload.isEmpty()) continue
-                    if (payload == "[DONE]") break
-                    val delta = runCatching {
-                        JSONObject(payload).getJSONArray("choices").getJSONObject(0)
-                            .optJSONObject("delta")?.optString("content").orEmpty()
-                    }.getOrDefault("")
+                    if (payload == "[DONE]") { finished=true; break }
+                    val entry=JSONObject(payload)
+                    check(!entry.has("error")) { "接口返回生成错误" }
+                    val part=entry.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                    when(part.optString("finish_reason")) {
+                        "length" -> throw OutputLimitException("服务端达到输出上限")
+                        "stop" -> finished=true
+                        "content_filter" -> error("服务端提前结束生成")
+                    }
+                    val delta=part.optJSONObject("delta")?.let { if(it.isNull("content")) "" else it.optString("content") }.orEmpty()
                     if (delta.isNotEmpty()) {
                         sb.append(delta)
                         onDelta(delta)
@@ -157,7 +162,8 @@ object Llm {
                 android.util.Log.i("LlmStream", "cancelled, partial=${sb.length}")
             }
         }
-        android.util.Log.i("LlmStream", "done len=${sb.length}")
+        if(canceller?.cancelled==true) throw java.util.concurrent.CancellationException("已停止生成")
+        check(finished) { "响应提前中断，未收到完成标记" }
         // P2-10：非取消且没有任何内容时，明确报错而不是当成“已停止生成”
         if (sb.isEmpty() && canceller?.cancelled != true) {
             error("流没有返回任何内容（可能是接口不兼容或返回了错误对象）")

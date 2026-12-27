@@ -139,10 +139,14 @@ fun ChatScreen(
     var pickerTicket by remember { mutableLongStateOf(0L) }
     var revision by remember { mutableIntStateOf(0) }
     val pendingDrafts = remember { mutableMapOf<Long,ComposerDraft>() }
+    var historyChoice by remember { mutableStateOf<HistoryChoice?>(null) }
+    historyChoice?.let { item ->
+        HistoryChoiceDialog(item) { choice -> item.result.complete(choice); historyChoice=null }
+    }
     var confirmation by remember { mutableStateOf<Pair<String,kotlinx.coroutines.CompletableDeferred<Boolean>>?>(null) }
     confirmation?.let { (target,answer) ->
         AlertDialog(onDismissRequest={ answer.complete(false) },title={ Text("允许向 $target 发送？") },
-            text={ Text("生成和重答可能发送问题、选中原文、助手设置、附件摘录和同范围历史。识图会发送处理后的图片。普通对话摘要可能发送对话内容。可在资料范围中改为仅限本机。") },
+            text={ Text("生成和重答可能发送问题、选中原文、助手设置、附件摘录和同范围历史。识图会发送处理后的图片。离线、旧版及仅限本机的历史不会随请求发送。普通对话摘要可能发送对话内容。可在资料范围中改为仅限本机。") },
             confirmButton={ TextButton(onClick={ answer.complete(true) }) { Text("允许此服务") } },
             dismissButton={ TextButton(onClick={ answer.complete(false) }) { Text("取消") } })
     }
@@ -267,7 +271,7 @@ fun ChatScreen(
     var newChatLorebookId by remember { mutableStateOf<Long?>(null) }
     var newChatLoreName by remember { mutableStateOf<String?>(null) }
     var showNewChatLorePicker by remember { mutableStateOf(false) }
-    var showOnboarding by remember { mutableStateOf(db.getSetting("onboarding_done") == "0") }
+    var showOnboarding by remember { mutableStateOf(db.getSetting("onboarding_done") == "0" && initialId?.let { db.getSetting("mode_$it") } != "搜原文") }
     var showGenPanel by remember { mutableStateOf(false) }
     var genParams by remember { mutableStateOf(GenParams()) }
     var showMemoryDialog by remember { mutableStateOf(false) }
@@ -303,6 +307,10 @@ fun ChatScreen(
         current?.let { row ->
             pendingDrafts[row.id]=ComposerDraft(input,pendingImage,pendingDocPath,pendingDocName,pendingDocText,pendingDocFull)
             db.setSetting("draft_${row.id}",input)
+            if(input.isBlank() && pendingImage==null && pendingDocPath==null)
+                db.setSetting("draft_private_${row.id}","0")
+            else if(AppNetwork.offline(db) || Library.resolve(db,row).local)
+                db.setSetting("draft_private_${row.id}","1")
         }
     }
     fun newTask() {
@@ -326,24 +334,6 @@ fun ChatScreen(
         withContext(Dispatchers.IO) {
             chatsChat = db.listChats(MODE_CHAT)
             chatsWork = db.listChats(MODE_WORK)
-        }
-    }
-
-    /** 没有发过任何消息的会话不留档：切走/退出时删除。 */
-    fun discardIfEmpty(row: ChatRow?, exceptId: Long? = null) {
-        val r = row ?: return
-        if (r.id==exceptId || input.isNotEmpty() || pendingImage!=null || pendingDocPath!=null) return
-        scope.launch {
-            val empty = withContext(Dispatchers.IO) { db.messageCount(r.id) == 0 }
-            if (empty) {
-                withContext(Dispatchers.IO) {
-                    db.deleteChat(r.id)
-                    if (db.getSetting("last_chat_id") == r.id.toString()) {
-                        db.setSetting("last_chat_id", "")
-                    }
-                }
-                reloadLists()
-            }
         }
     }
 
@@ -428,7 +418,7 @@ fun ChatScreen(
             openChat(restored)
         } else {
             current = null
-                            ticket++;docBusy=false;input="";pendingImage=null;pendingDocPath=null;pendingDocText=null;pendingDocName=null
+            ticket++;docBusy=false;input="";pendingImage=null;pendingDocPath=null;pendingDocText=null;pendingDocName=null
             messages = emptyList()
         }
     }
@@ -529,9 +519,23 @@ fun ChatScreen(
      * 生成一条回答。choice 非空时临时使用所选模型（不落设置）。
      * 返回 (文本, 模型标识)
      */
+    suspend fun chooseHistory(row:ChatRow,source:Sources,last:Long?,remote:Boolean):HistoryDecision? {
+        if(!remote || last==null) return null
+        val choices=withContext(Dispatchers.IO) {
+            val ids=db.historyIdsTo(row.id,last).takeLast(32)
+            val recent=db.messagesByIds(row.id,ids)
+            if(recent.lastOrNull()?.deviceOnly!=true) null
+            else recent.filter { ContextPolicy.eligible(it,source,row.mode==MODE_WORK,true,false) }.takeLast(12)
+        } ?: return null
+        val request=HistoryChoice(choices)
+        historyChoice=request
+        return try { request.result.await() ?: error("已取消发送") } finally { historyChoice=null }
+    }
+
     suspend fun generateStreaming(
         chat: ChatRow, userText: String, parentId: Long?,
         choice: ModelPrefs.Choice?, attachment: String, source: Sources, onDelta: (String) -> Unit,
+        decision:HistoryDecision?=null,
     ): Pair<String, String> {
         suspend fun checkRunning() {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -539,21 +543,19 @@ fun ChatScreen(
         }
         checkRunning()
         val work=chat.mode==MODE_WORK
-        val selected=choice?.selection ?: ModelPrefs.forTask(db,source.local,false)
-        val provider=if(ModelPrefs.isCloud(selected)) "cloud" else "local"
+        val selected=if(decision?.local==true) ModelPrefs.forTask(db,true,false)
+            else choice?.selection ?: ModelPrefs.forTask(db,source.local,false)
+        val searchOnly=work && source.mode=="搜原文"
+        val cloud=ModelPrefs.isCloud(selected) && !searchOnly
+        val prepared=withContext(Dispatchers.IO) {
+            ContextPolicy.history(db,chat,parentId,source,cloud,decision?.ids)
+        }
+        val provider=if(cloud) "cloud" else "local"
         val gp = GenParamsStore.effective(db, chat.id, chat.mode)
         val budget = PromptPolicy.forMode(chat.mode, provider)
-        val (validIds, historyRows) = withContext(Dispatchers.IO) {
-            val ids = db.historyIdsTo(chat.id, parentId)
-            check(ids.lastOrNull() == parentId) { "问题已删除，请重新输入" }
-            val limit = if (chat.mode == MODE_CHAT) 200 else 32
-            val carry=work && db.getSetting("carry_${chat.id}")=="1" && !source.local && provider=="local"
-            val rows=db.messagesByIds(chat.id,ids.dropLast(1).takeLast(limit)).filter {
-                it.state=="complete" && (!work || it.scopeKey==source.key || carry && it.role=="user")
-            }
-            ids.toHashSet() to rows
-        }
-        val history = PromptPolicy.fitHistory(historyRows.map { it.role to ContextBuilder.message(it) }, budget.history)
+        val validIds=prepared.ids
+        val historyRows=prepared.rows
+        val history=ContextPolicy.pack(prepared,budget.history)
         val card = withContext(Dispatchers.IO) {
             chat.characterId?.let { cid -> db.listCharacters().firstOrNull { it.id == cid } }
                 ?.let { CardParser.fromJson(it.cardJson, null) }
@@ -563,10 +565,10 @@ fun ChatScreen(
             ?: "你是一个中文助手。默认用简体中文回答；回答简洁自然。"
         val lore = if (chat.mode == MODE_CHAT && budget.lore > 0) withContext(Dispatchers.IO) {
             lorebookBlock(context, db, chat.id, db.chatLoreIds(chat.id), userText, historyRows,
-                useSticky = parentId == db.messages(chat.id, 1).lastOrNull()?.id)
+                useSticky = prepared.useMemory && parentId == db.messages(chat.id, 1).lastOrNull()?.id)
         } else null
-        val summary=if(work) null else withContext(Dispatchers.IO) { db.latestSummary(chat.id,validIds)?.text }
-        val memory = if (!work && budget.memory > 0) withContext(Dispatchers.IO) {
+        val summary=if(!prepared.useMemory) null else withContext(Dispatchers.IO) { db.latestSummary(chat.id,validIds)?.text }
+        val memory = if (prepared.useMemory && budget.memory > 0) withContext(Dispatchers.IO) {
             LongMemory.format(LongMemory.recall(context, db, chat.id, userText, validIds), budget.memory)
         } else ""
         val persona = ProfileStore.augment(db, listOfNotNull(
@@ -683,7 +685,7 @@ fun ChatScreen(
         withContext(kotlinx.coroutines.NonCancellable+Dispatchers.IO) {
             if(db.chatById(row.id)!=null) db.addMessage(row.id,"assistant",
                 streamingText?.takeIf { it.isNotBlank() } ?: label,question,null,lastCitations,
-                scopeKey=source.key,state=if(stopped) "stopped" else "failed")
+                scopeKey=source.key,deviceOnly=true,state=GenerationState.interrupted(t,stopped))
         }
         reloadMessages()
     }
@@ -701,6 +703,8 @@ fun ChatScreen(
             return
         }
         val source=Library.resolve(db,row)
+        val restricted=source.local || AppNetwork.offline(db) || source.mode=="搜原文" ||
+            db.getSetting("draft_private_${row.id}")=="1"
         var question:Long?=null
         input=""
         db.setSetting("draft_${row.id}","")
@@ -718,7 +722,10 @@ fun ChatScreen(
         scope.launch {
             try {
                 val parent = withContext(Dispatchers.IO) { db.messages(row.id, 1).lastOrNull()?.id }
-                // 图片：先走视觉模型拿描述，再作为本条消息上下文
+                val decision=chooseHistory(row,source,parent,!restricted &&
+                    (ModelPrefs.isCloud(ModelPrefs.chatSel(db)) || img!=null && ModelPrefs.isCloud(ModelPrefs.visionSel(db))))
+                val privateTurn=restricted || decision?.local==true
+                // Establish the destination before processing an image or sending any bytes.
                 var attachmentsJson: String? = null
                 var attachment = ""
                 if (docPath != null) {
@@ -738,7 +745,7 @@ fun ChatScreen(
                 if (img != null) {
                     visionBusy=true
                     val searchOnly=row.mode==MODE_WORK && source.mode=="搜原文"
-                    val selection=ModelPrefs.forTask(db,source.local || searchOnly,true)
+                    val selection=ModelPrefs.forTask(db,privateTurn || searchOnly,true)
                     if(row.mode==MODE_WORK && source.mode=="严格资料") check(source.docs.isNotEmpty()) { "请先选择已就绪资料" }
                     val remoteVision=ModelPrefs.cloudModel(db,selection)
                     if(ModelPrefs.isCloud(selection)) permit(requireNotNull(remoteVision))
@@ -759,9 +766,9 @@ fun ChatScreen(
                                 android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
                                 prompt = prompt, canceller = c).getOrThrow()
                         } else {
-                            val model = ModelPrefs.localModel(selection) ?: error("本地识图模型无效")
+                            val model = ModelPrefs.localModel(selection) ?: error("请到模型中心安装并选择本地识图模型")
                             if (!Catalog.isInstalled(context, model)) error("本地识图模型未安装，请先下载")
-                            LocalVision.describeModel(context, model, img, prompt, 256).getOrThrow()
+                            LocalVision.describeModel(context, model, img, prompt, 512,localCancel).getOrThrow()
                         }
                     }
                     if (localCancel.get()) throw kotlinx.coroutines.CancellationException("已停止生成")
@@ -784,22 +791,24 @@ fun ChatScreen(
                 if (localCancel.get()) throw kotlinx.coroutines.CancellationException("已停止生成")
                 val userMsgId = withContext(Dispatchers.IO) {
                     if(row.mode==MODE_WORK) Library.record(db,source)
-                    db.addMessage(row.id,"user",display,parent,attachments=attachmentsJson,scopeKey=source.key)
+                    db.addMessage(row.id,"user",display,parent,attachments=attachmentsJson,scopeKey=source.key,deviceOnly=privateTurn)
                 }
                 question=userMsgId
                 messages = messages + MessageRow(
                     userMsgId, row.id, "user", display, System.currentTimeMillis(), parent,
-                    attachments=attachmentsJson,scopeKey=source.key
+                    attachments=attachmentsJson,scopeKey=source.key,deviceOnly=privateTurn
                 )
-                val (rawReply,modelLabel)=generateStreaming(row,display,userMsgId,null,attachment,source,deltaSink())
+                db.setSetting("draft_private_${row.id}","0")
+                val chosen=if(privateTurn) HistoryDecision(true,emptySet()) else decision
+                val (rawReply,modelLabel)=generateStreaming(row,display,userMsgId,null,attachment,source,deltaSink(),chosen)
                 val reply = if (rawReply.isBlank()) "（已停止生成）" else rawReply
                 streamingModel = modelLabel
                 val id = withContext(Dispatchers.IO) {
-                    db.addMessage(row.id,"assistant",reply,userMsgId,modelLabel,lastCitations,scopeKey=source.key)
+                    db.addMessage(row.id,"assistant",reply,userMsgId,modelLabel,lastCitations,scopeKey=source.key,deviceOnly=privateTurn || modelLabel.startsWith("local:"))
                 }
                 messages = messages + MessageRow(
                     id, row.id, "assistant", reply, System.currentTimeMillis(), userMsgId, modelLabel,
-                    citations=lastCitations,scopeKey=source.key
+                    citations=lastCitations,scopeKey=source.key,deviceOnly=privateTurn || modelLabel.startsWith("local:")
                 )
                 withContext(Dispatchers.IO) {
                     db.log("send", id, modelLabel)
@@ -846,6 +855,7 @@ fun ChatScreen(
         lastCitations = null
         val row = current ?: return
         val source=Library.resolve(db,row)
+        val privateTurn=source.local || AppNetwork.offline(db) || source.mode=="搜原文"
         var question:Long?=null
         sending = true
         streamingText = ""
@@ -857,10 +867,14 @@ fun ChatScreen(
                 val attachment = ContextBuilder.message(parent).removePrefix(parent.content)
                 check(parent.scopeKey==source.key) { "范围或版本已变化，请在当前范围重新提问" }
                 question=parentId
-                val (rawReply2,modelLabel)=generateStreaming(row,parent.content,parentId,choice,attachment,source,deltaSink())
+                val effectiveChoice=if(parent.deviceOnly && choice==null)
+                    ModelPrefs.Choice(ModelPrefs.forTask(db,true,false),"","") else choice
+                val decision=chooseHistory(row,source,parent.parentId,ModelPrefs.isCloud(
+                    effectiveChoice?.selection ?: ModelPrefs.forTask(db,privateTurn,false)))
+                val (rawReply2,modelLabel)=generateStreaming(row,parent.content,parentId,effectiveChoice,attachment,source,deltaSink(),decision)
                 val reply = if (rawReply2.isBlank()) "（已停止生成）" else rawReply2
                 withContext(Dispatchers.IO) {
-                    val id=db.addMessage(row.id,"assistant",reply,parentId,modelLabel,lastCitations,scopeKey=source.key)
+                    val id=db.addMessage(row.id,"assistant",reply,parentId,modelLabel,lastCitations,scopeKey=source.key,deviceOnly=privateTurn || modelLabel.startsWith("local:"))
                     db.log(kind, id, modelLabel)
                 }
                 reloadMessages()
@@ -938,7 +952,7 @@ fun ChatScreen(
                                 }
                                 if (current?.id == row.id) {
                                     current = null
-                            ticket++;docBusy=false;input="";pendingImage=null;pendingDocPath=null;pendingDocText=null;pendingDocName=null
+            ticket++;docBusy=false;input="";pendingImage=null;pendingDocPath=null;pendingDocText=null;pendingDocName=null
                                     messages = emptyList()
                                 }
                                 reloadLists()
@@ -967,7 +981,7 @@ fun ChatScreen(
                                 }
                                 if (current?.id == row.id) {
                                     current = null
-                            ticket++;docBusy=false;input="";pendingImage=null;pendingDocPath=null;pendingDocText=null;pendingDocName=null
+            ticket++;docBusy=false;input="";pendingImage=null;pendingDocPath=null;pendingDocText=null;pendingDocName=null
                                     messages = emptyList()
                                 }
                                 reloadLists()
@@ -1040,7 +1054,7 @@ fun ChatScreen(
                                         onClick = { menuOpen = false; showLorePicker = true }
                                     )
                                 }
-                                DropdownMenuItem(
+                                if(current?.mode==MODE_CHAT) DropdownMenuItem(
                                     text = { Text("聊天背景") },
                                     onClick = { menuOpen = false; showBgDialog = true }
                                 )
@@ -1048,7 +1062,7 @@ fun ChatScreen(
                                     text = { Text("音色") },
                                     onClick = { menuOpen = false; showVoicePicker = true }
                                 )
-                                DropdownMenuItem(
+                                if(current?.mode==MODE_CHAT) DropdownMenuItem(
                                     text = { Text("会话记忆") },
                                     onClick = { menuOpen = false; showMemoryDialog = true }
                                 )
@@ -1078,7 +1092,7 @@ fun ChatScreen(
                         val pi = pendingImage
                         if (pi != null) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                            val bmp=thumbnail(pi)
+                                val bmp=thumbnail(pi)
                                 if (bmp != null) {
                                     Image(
                                         bitmap = bmp.asImageBitmap(),
@@ -1283,7 +1297,8 @@ fun ChatScreen(
                                             )
                                         }
                                     }
-                                    if(m.state!="complete") Text(if(m.state=="stopped") "已停止 · 不计入记忆" else "生成失败 · 可重试",color=AppColors.warn)
+                                    if(m.deviceOnly && m.state=="complete") Text("仅本机历史",color=AppColors.muted,fontSize=10.sp)
+                                    if(m.state!="complete") Text(GenerationState.label(m.state),color=AppColors.warn)
                                     if(current?.mode==MODE_WORK) {
                                         EvidenceDeck(db,current!!,m.citations,m,sending,{ revision++ }) { notice=it }
                                         if(m.state!="complete" && !m.detached)
@@ -1296,9 +1311,9 @@ fun ChatScreen(
                                                     tts.stop()
                                                 } else {
                                                     val readActions = db.getSetting("tts_read_actions") == "1"
-                                                val speakText=if(current?.mode==MODE_WORK) {
-                                                    if(db.getSetting("read_refs")=="1") m.content else m.content.replace(Regex("""\[\d+]"""),"")
-                                                } else ttsText(m.content,readActions)
+                                                    val speakText=if(current?.mode==MODE_WORK) {
+                                                        if(db.getSetting("read_refs")=="1") m.content else m.content.replace(Regex("""\[\d+]"""),"")
+                                                    } else ttsText(m.content,readActions)
                                                     if (speakText.isBlank()) {
                                                         android.widget.Toast.makeText(
                                                             context, "这条消息只有动作描写", android.widget.Toast.LENGTH_SHORT
@@ -1368,8 +1383,9 @@ fun ChatScreen(
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
                                 Surface(color = ChCard, shape = RoundedCornerShape(14.dp)) {
                                     Column(Modifier.padding(12.dp)) {
-                                    if(current?.mode==MODE_WORK && lastCitations!=null)
-                                        EvidenceDeck(db,current!!,lastCitations,null,true,{},{})
+                                        if(current?.mode==MODE_WORK && lastCitations!=null) {
+                                            EvidenceDeck(db,current!!,lastCitations,null,true,{},{})
+                                        }
                                         Text(
                                             if (st.isEmpty()) "正在生成…" else st,
                                             color = AppColors.text, fontSize = 14.sp
@@ -1545,7 +1561,7 @@ fun ChatScreen(
                 }
 
                 slider("温度", genParams.temperature.toFloat(), 0f..1.5f,
-                    String.format("%.2f", genParams.temperature)) {
+                    String.format(java.util.Locale.ROOT,"%.2f", genParams.temperature)) {
                     var v = it.toDouble()
                     if (chatRow.mode == MODE_WORK && v > 0.6) v = 0.6
                     persist(genParams.copy(temperature = v))
@@ -1554,7 +1570,7 @@ fun ChatScreen(
                     Text("工作任务的温度上限为 0.60", color = AppColors.muted, fontSize = 10.sp)
                 }
                 slider("top_p", genParams.topP.toFloat(), 0.1f..1f,
-                    String.format("%.2f", genParams.topP)) { persist(genParams.copy(topP = it.toDouble())) }
+                    String.format(java.util.Locale.ROOT,"%.2f", genParams.topP)) { persist(genParams.copy(topP = it.toDouble())) }
                 slider("top_k", genParams.topK.toFloat(), 0f..100f, "${genParams.topK}") {
                     persist(genParams.copy(topK = it.toInt()))
                 }
@@ -1563,7 +1579,7 @@ fun ChatScreen(
                     persist(genParams.copy(maxTokens = (it / 16).toInt() * 16))
                 }
                 slider("重复惩罚", genParams.repPenalty.toFloat(), 1f..1.5f,
-                    String.format("%.2f", genParams.repPenalty)) {
+                    String.format(java.util.Locale.ROOT,"%.2f", genParams.repPenalty)) {
                     persist(genParams.copy(repPenalty = it.toDouble()))
                 }
 
@@ -1609,7 +1625,7 @@ fun ChatScreen(
     }
 
     // ---------- 首次启动引导 ----------
-    if (showOnboarding) {
+    if (showOnboarding && current?.let { db.getSetting("mode_${it.id}") }!="搜原文") {
         fun finishGuide(target: String?) {
             db.setSetting("onboarding_done", "1")
             if (target != null) db.setSetting("guide_target", target)

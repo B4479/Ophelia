@@ -51,7 +51,9 @@ object ColumnStats {
                             header=true
                             continue
                         }
-                        if(!row.contains(filter,true)) continue
+                        if(filter.isNotEmpty() && row.split('\t').none {
+                            '=' in it && it.substringAfter('=').contains(filter,true)
+                        }) continue
                         val selected=requireNotNull(cell) { "存在缺列记录，停止合计" }
                         add(selected.substringAfter('='),selected.substringBefore('='))
                     }
@@ -59,8 +61,10 @@ object ColumnStats {
                     val i=key.toInt()-1
                     val lines=block.split(Regex("""\n(?=行\d+\t)"""))
                     title=requireNotNull(cells(lines.first().removePrefix("【表格】"),sep).getOrNull(i)) { "表头缺列" }
-                    lines.drop(1).filter { it.contains(filter,true) }.forEach { row ->
-                        val v=requireNotNull(cells(row.substringAfter('\t'),sep).getOrNull(i)) { "存在缺列记录，停止合计" }
+                    for(row in lines.drop(1)) {
+                        val data=cells(row.substringAfter('\t'),sep)
+                        if(data.none { it.contains(filter,true) }) continue
+                        val v=requireNotNull(data.getOrNull(i)) { "存在缺列记录，停止合计" }
                         add(v,row.substringBefore('\t'))
                     }
                 }

@@ -21,7 +21,7 @@ object LocalVision {
 
     private external fun nativeLoad(modelPath: String, mmprojPath: String, nThreads: Int): Long
     private external fun nativeDescribe(
-        handle: Long, rgb: ByteArray, width: Int, height: Int, prompt: String, maxTokens: Int
+        handle: Long, rgb: ByteArray, width: Int, height: Int, prompt: String, maxTokens: Int, stopped:java.util.concurrent.atomic.AtomicBoolean
     ): String
     private external fun nativeIsReady(handle: Long): Boolean
     private external fun nativeFree(handle: Long)
@@ -32,6 +32,7 @@ object LocalVision {
         if (handle != 0L) {
             runCatching { nativeFree(handle) }
             handle = 0L
+            ModelMemory.visionLoaded=false
             loadedKey = null
         }
     }
@@ -44,6 +45,7 @@ object LocalVision {
         imagePath: String,
         prompt: String,
         maxTokens: Int = 256,
+        stopped:java.util.concurrent.atomic.AtomicBoolean=java.util.concurrent.atomic.AtomicBoolean(),
     ): Result<String> = runCatching {
         synchronized(lock) {
             val main = Catalog.file(context, model)
@@ -54,14 +56,16 @@ object LocalVision {
                 val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
                 handle = nativeLoad(main.absolutePath, proj.absolutePath, threads)
                 if (handle == 0L) error("本地识图模型加载失败")
+                ModelMemory.visionLoaded=true
                 loadedKey = model.id
             }
+            if(stopped.get()) throw java.util.concurrent.CancellationException()
             val bmp = decodeScaled(imagePath) ?: error("图片读取失败")
             val rgb = toRgb(bmp)
             val w = bmp.width
             val h = bmp.height
             bmp.recycle()
-            nativeDescribe(handle, rgb, w, h, prompt, maxTokens).ifBlank { "（没有识别出内容）" }
+            nativeDescribe(handle, rgb, w, h, prompt, maxTokens,stopped).ifBlank { error("没有识别出内容") }
         }
     }
 

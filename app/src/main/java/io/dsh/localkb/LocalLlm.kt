@@ -71,6 +71,7 @@ object LocalLlm {
         val h = nativeLoad(modelPath, threads, nCtx)
         if (h == 0L) return false
         handle = h
+        ModelMemory.chatLoaded=true
         loadedPath = modelPath
         chatTemplate = runCatching { nativeChatTemplate(h) }.getOrDefault("")
         templateStops = deriveStops(chatTemplate)
@@ -88,6 +89,7 @@ object LocalLlm {
         if (handle != 0L) {
             runCatching { nativeFree(handle) }
             handle = 0L
+            ModelMemory.chatLoaded=false
             loadedPath = null
             chatTemplate = ""
             templateStops = emptyArray()
@@ -176,12 +178,13 @@ object LocalLlm {
         onPacked(packed)
         val prompt = packed.prompt
         val sink = object : TokenSink {
-            override fun onToken(text: String): Boolean = !cancelled() && (onToken?.invoke(text) ?: true)
+            override fun onToken(text: String): Boolean = !cancelled() && (text.isEmpty() || onToken?.invoke(text) != false)
         }
         val t0 = System.currentTimeMillis()
         val out = runCatching {
             nativeGenerate(handle, prompt, tokenLimit, effective.temperature.toFloat(), effective.topP.toFloat(), effective.topK, effective.repPenalty.toFloat(), sink, extraStops)
         }.getOrElse { return Result.failure(it) }
+        if(cancelled()) return Result.failure(java.util.concurrent.CancellationException("已停止生成"))
         val clean = sanitize(out)
         if (clean.isBlank() && !cancelled()) return Result.failure(IllegalStateException("本地模型未能生成回答，请检查模型或缩短输入"))
         val elapsed = System.currentTimeMillis() - t0
