@@ -1,18 +1,23 @@
 name: Verify signed Android upgrade
+run-name: Verify signed APK · ${{ inputs.tag || github.ref_name }}
 on:
   push:
     branches: ['verify/v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: Candidate release tag
+        description: Candidate release tag (leave blank to verify only the v0.5.0 fixture)
         type: string
-        required: true
+        required: false
 permissions:
   contents: read
 jobs:
   upgrade:
     if: github.repository == 'B4479/Ophelia'
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [29, 35]
     runs-on: ubuntu-24.04
     timeout-minutes: 22
     steps:
@@ -25,11 +30,16 @@ jobs:
           REQUESTED: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          tag=${REQUESTED:-${GITHUB_REF_NAME#verify/}}
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag=$REQUESTED
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then tag=${GITHUB_REF_NAME#verify/}; fi
+          versions=(v0.5.0)
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            versions+=("$tag")
+          fi
           repo="/repos/$GITHUB_REPOSITORY"
           gh api "$repo/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
-          for v in v0.5.0 "$tag"; do
+          for v in "${versions[@]}"; do
             folder="$RUNNER_TEMP/$v"
             mkdir -p "$folder"
             for name in SHA256SUMS "Ophelia-$v-arm64-v8a.apk" SOURCE-COMMIT.txt; do
@@ -38,18 +48,27 @@ jobs:
             done
             (cd "$folder" && sha256sum -c SHA256SUMS)
           done
-          test "$(tr -d '\r\n' < "$RUNNER_TEMP/$tag/SOURCE-COMMIT.txt")" = "$GITHUB_SHA"
+          if [[ -n "$tag" ]]; then
+            test "$(tr -d '\r\n' < "$RUNNER_TEMP/$tag/SOURCE-COMMIT.txt")" = "$GITHUB_SHA"
+          fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
-      - name: Boot disposable API 35 device and test an in-place upgrade
+      - name: Test offline document import and signed upgrade on API ${{ matrix.api }}
         run: |
           set -euo pipefail
           sudo chmod 666 /dev/kvm
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          sdkmanager 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
-          echo no | avdmanager create avd -n upgrade -k 'system-images;android-35;google_apis;x86_64' --force
+          sdkmanager 'platform-tools' 'emulator' 'system-images;android-${{ matrix.api }};google_apis;x86_64'
+          echo no | avdmanager create avd -n upgrade -k 'system-images;android-${{ matrix.api }};google_apis;x86_64' --force
           emulator -avd upgrade -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -no-metrics > "$RUNNER_TEMP/emu.log" 2>&1 &
           trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
           timeout 360 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 2; done' || { tail -50 "$RUNNER_TEMP/emu.log"; exit 1; }
           adb shell input keyevent 82
           adb shell getprop ro.product.cpu.abilist
-          python3 tools/upgrade_smoke.py "$RUNNER_TEMP/v0.5.0/Ophelia-v0.5.0-arm64-v8a.apk" "$RUNNER_TEMP/$TAG/Ophelia-$TAG-arm64-v8a.apk" "${TAG#v}"
+          adb shell wm size 1080x2220
+          adb shell wm density 360
+          adb shell settings put secure show_ime_with_hard_keyboard 0
+          args=("$RUNNER_TEMP/v0.5.0/Ophelia-v0.5.0-arm64-v8a.apk")
+          if [[ -n "$TAG" ]]; then
+            args+=("$RUNNER_TEMP/$TAG/Ophelia-$TAG-arm64-v8a.apk" "${TAG#v}")
+          fi
+          python3 tools/upgrade_smoke.py "${args[@]}"
