@@ -20,3 +20,8 @@ class PickerTest(TestCase):
                           '<node text="probe.txt" bounds="[14,21][16,25]"/></hierarchy>')
         with patch.object(smoke, "ui", return_value=tree):
             self.assertEqual(smoke.find("probe.txt", 1)["bounds"], "[14,21][16,25]")
+
+    def test_long_press_selects_a_file_in_multiple_selection_mode(self):
+        with patch.object(smoke, "shell") as shell, patch.object(smoke.time, "sleep"):
+            smoke.click({"bounds":"[14,21][16,25]"}, hold=True)
+            shell.assert_called_once_with("input", "swipe", "15", "23", "15", "23", "850")

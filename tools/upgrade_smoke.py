@@ -54,9 +54,13 @@ def find(label, attempts=12):
 def tap(label):
     click(find(label))
 
-def click(node):
+def click(node, hold=False):
     x1,y1,x2,y2=map(int,re.findall(r"-?\d+",node.get("bounds","")))
-    shell("input","tap",str((x1+x2)//2),str((y1+y2)//2))
+    x,y=str((x1+x2)//2),str((y1+y2)//2)
+    if hold:
+        shell("input","swipe",x,y,x,y,"850")
+    else:
+        shell("input","tap",x,y)
     time.sleep(0.6)
 
 def import_document():
@@ -77,17 +81,37 @@ def import_document():
                        if n.get("content-desc") in ("Show roots","Open navigation drawer","Navigate up")),None)
             click(menu if menu is not None else find("android.widget.ImageButton"))
         tap("Downloads")
-    # Tap the text, not the preview affordance on the document icon.
-    tap(DOCUMENT)
-    time.sleep(1)
-    tree = ui()
-    if "导入预览" not in ET.tostring(tree,encoding="unicode"):
-        for node in tree.iter("node"):
-            if (node.get("text","").upper() in ("OPEN","SELECT","DONE")
-                    or node.get("content-desc","").upper() in ("OPEN","SELECT","DONE")
-                    or node.get("resource-id","").endswith(":id/action_menu_select")):
-                click(node)
-                break
+    # Android 11 opens Downloads in grid view. The list layout keeps
+    # the selection target clear of the separate thumbnail preview.
+    find(DOCUMENT)
+    for attempt in range(8):
+        tree = ui()
+        nodes=list(tree.iter("node"))
+        if any(n.get("text")=="开始导入" or n.get("package")==APP for n in nodes):
+            break
+        controls=[n for n in nodes if n.get("enabled")=="true"]
+        def button(*labels):
+            return next((n for n in controls if n.get("text","").upper() in labels
+                         or n.get("content-desc","").upper() in labels),None)
+        confirm=button("OPEN","SELECT","DONE","CHOOSE","OK")
+        listing=button("LIST VIEW")
+        title=button(DOCUMENT.upper())
+        print("Picker",attempt,[(n.get("text"),n.get("content-desc"),n.get("bounds"))
+              for n in nodes if n.get("text") or n.get("content-desc")],flush=True)
+        if confirm is not None:
+            click(confirm)
+        elif listing is not None:
+            click(listing)
+        elif button("SELECT ALL") is not None:
+            click(button("SELECT ALL"))
+        elif title is not None:
+            if attempt==4 and button("MORE OPTIONS") is not None:
+                click(button("MORE OPTIONS"))
+            else:
+                click(title,hold=attempt in (2,3,6))
+        elif button("SHOW ROOTS") is None:
+            shell("input","keyevent","BACK")
+        time.sleep(0.75)
     tap("开始导入")
     find("就绪",30)
     print("Imported offline fixture into v0.5.0",flush=True)
