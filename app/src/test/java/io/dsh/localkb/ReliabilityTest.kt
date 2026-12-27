@@ -16,7 +16,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [29, 34])
 class ReliabilityTest {
     private lateinit var context: Context
     private lateinit var db: Db
