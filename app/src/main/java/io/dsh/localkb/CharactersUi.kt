@@ -106,7 +106,7 @@ private data class PendingImport(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CharacterScreen(db: Db, tts: TtsPlayer, onBack: () -> Unit) {
+fun CharacterScreen(db: Db, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -115,10 +115,10 @@ fun CharacterScreen(db: Db, tts: TtsPlayer, onBack: () -> Unit) {
     var pending by remember { mutableStateOf<PendingImport?>(null) }
     var showAddMenu by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
-    var tab by remember { mutableStateOf(0) }              // 0=角色卡 1=世界书
+    var tab by remember { mutableIntStateOf(0) }              // 0=角色卡 1=世界书
     var showNewLorebook by remember { mutableStateOf(false) }
     var showLoreAddMenu by remember { mutableStateOf(false) }
-    var loreRefresh by remember { mutableStateOf(0) }
+    var loreRefresh by remember { mutableIntStateOf(0) }
     var detailBook by remember { mutableStateOf<Lorebook?>(null) }
 
     suspend fun reload() {
@@ -175,8 +175,7 @@ fun CharacterScreen(db: Db, tts: TtsPlayer, onBack: () -> Unit) {
                 LorebookListInline(
                     db = db,
                     refreshKey = loreRefresh,
-                    onOpen = { detailBook = it },
-                    onCreate = { showNewLorebook = true }
+                    onOpen = { detailBook = it }
                 )
             } else {
 

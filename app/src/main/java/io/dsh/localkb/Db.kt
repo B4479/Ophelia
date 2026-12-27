@@ -133,6 +133,7 @@ data class Hit(
     val version: String = "",
     val kbName: String = "",
     val signal: Int = 0,
+    val synonym: String? = null,
 )
 
 data class TurnMemory(
@@ -180,7 +181,7 @@ const val MODE_ALWAYS = "always"
 const val MODE_KEYWORD = "keyword"
 const val MODE_VECTOR = "vector"
 
-class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 23) {
+class Db(context: Context, private val credentials: CredentialCipher = AppSecrets) : SQLiteOpenHelper(context, "localkb.db", null, 24) {
 
     internal val base = context.applicationContext.filesDir
     private val attachmentRoot = java.io.File(base, "attachments").canonicalFile
@@ -381,6 +382,11 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
         ensureColumn(db, "message", "state", "TEXT NOT NULL DEFAULT 'complete'")
         ensureColumn(db, "chunk", "position", "INTEGER NOT NULL DEFAULT 0")
         Library.create(db)
+        ensureColumn(db, "indexed_chunk", "doc_id", "INTEGER")
+        db.execSQL("""CREATE TRIGGER IF NOT EXISTS indexed_chunk_move AFTER UPDATE OF doc_id ON chunk BEGIN
+            UPDATE indexed_chunk SET doc_id=NEW.doc_id WHERE id=NEW.id;
+            END""")
+        VectorBlocks.create(db)
         ensureColumn(db, "message", "detached", "INTEGER NOT NULL DEFAULT 0")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_parent ON message(chat_id,parent_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_turn_message ON turn_memory(chat_id,message_id)")
@@ -1225,7 +1231,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
             db.delete("chunk", "kb_id=?", arrayOf(id.toString()))
             db.delete("doc", "kb_id=?", arrayOf(id.toString()))
             db.delete("kb", "id=?", arrayOf(id.toString()))
-            db.delete("setting","k=?", arrayOf("private_$id"))
+            db.delete("setting","k IN (?,?,?)", arrayOf("private_$id", Synonyms.key(id), VectorBlocks.key(id)))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1404,7 +1410,7 @@ class Db(context: Context, private val credentials: CredentialCipher = AppSecret
                     put("position", offsets.getOrNull(i) ?: 0)
                 }
                 val id = db.insertOrThrow("chunk", null, cv)
-                Hybrid.index(db, id, text)
+                Hybrid.index(db, id, docId, text)
             }
             db.setTransactionSuccessful()
         } finally {

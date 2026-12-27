@@ -48,7 +48,7 @@ object Extract {
             "pptx" -> pptx(file)
             "xlsx" -> DocumentFormats.xlsx(file)
             "rtf" -> blocks(RtfText.decode(file.readBytes()))
-            "image" -> ocrImage(context, file)
+            "image" -> ocrImage(file)
             "csv" -> csv(file)
             else -> text(file)
         }
@@ -276,7 +276,7 @@ object Extract {
         return Tasks.await(recognizer.process(image)).text
     }
 
-    private fun ocrImage(context: Context, file: File): List<Pair<Int, String>> {
+    private fun ocrImage(file: File): List<Pair<Int, String>> {
         val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
         android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
         require(bounds.outWidth > 0 && bounds.outHeight > 0) { "图片无法读取" }

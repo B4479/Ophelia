@@ -19,14 +19,13 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.getValue
@@ -102,7 +101,7 @@ private fun AppRoot(db: Db, link:List<String>?) {
     }
     val context = LocalContext.current
     val tts = remember { AudioHub.tts(context) }
-    val amb = remember { AudioHub.ambience(context) }
+    val amb = remember { AudioHub.ambience }
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             DataBackup.clearAbandonedPreviews(context)
@@ -135,8 +134,8 @@ private fun AppRoot(db: Db, link:List<String>?) {
 
     // 状态栏/导航栏图标颜色跟随主题深浅
     val view = LocalView.current
-    val activity = LocalContext.current as? android.app.Activity
-    LaunchedEffect(AppColors.bg) {
+    val activity = androidx.activity.compose.LocalActivity.current
+    LaunchedEffect(activity, view, AppColors.bg) {
         val w = activity?.window ?: return@LaunchedEffect
         val controller = androidx.core.view.WindowCompat.getInsetsController(w, view)
         val light = !AppColors.isDark()
@@ -183,7 +182,7 @@ private fun HomeScreen(db: Db, onOpenChat: (Long?)->Unit, start:(List<Long>,Stri
     var editName by remember { mutableStateOf("") }
     var editNote by remember { mutableStateOf("") }
     var topkKb by remember { mutableStateOf<KbRow?>(null) }
-    var topkValue by remember { mutableStateOf(5f) }
+    var topkValue by remember { mutableFloatStateOf(5f) }
     var topkSaveJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
 
@@ -235,7 +234,7 @@ private fun HomeScreen(db: Db, onOpenChat: (Long?)->Unit, start:(List<Long>,Stri
                 actions = {
                     IconButton(onClick=settings) { Icon(Icons.Filled.Settings,"设置",tint=AppColors.text) }
                     IconButton(onClick={onOpenChat(null)}) {
-                        Icon(Icons.Filled.Chat, contentDescription = "对话", tint = AppColors.text)
+                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "对话", tint = AppColors.text)
                     }
                 }
             )

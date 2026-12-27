@@ -151,7 +151,7 @@ fun BackupScreen(db: Db, onBack: () -> Unit) {
                     preview = null
                     runTask("正在恢复，请保持应用打开…") {
                         AudioHub.tts(context).resetForRestore()
-                        AudioHub.ambience(context).stop()
+                        AudioHub.ambience.stop()
                         withContext(Dispatchers.IO + NonCancellable) {
                             p.use { DataBackup.restore(context, db, it, allowMissing) }
                         }

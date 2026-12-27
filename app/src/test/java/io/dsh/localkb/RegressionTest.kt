@@ -136,7 +136,7 @@ class RegressionTest {
         assertEquals("preserved", db.listKbs().single().name)
         val c = chat(); val id = db.addMessage(c, "user", "upgraded")
         assertEquals(id, db.historyTo(c, id).single().id)
-        assertEquals(23, db.readableDatabase.version)
+        assertEquals(24, db.readableDatabase.version)
         assertNotNull(db.chatRevision(c))
     }
     @Test fun ancestorTraversalExcludesSiblingAndFutureAndHandlesCycles() {
@@ -606,6 +606,9 @@ class RegressionTest {
 
     @Test fun semanticOnlyHitSurvivesBlobLengthFilter() {
         val kb = db.createKb("dense-only")
+        // This pair now also has a lexical alias. Isolate the vector path, including
+        // the zero-hit and wrong-dimension controls, with the library switch.
+        Synonyms.save(db,kb,Synonyms.Vocabulary(enabled=false))
         val doc = db.addDoc(kb, "sample.txt", "text")
         val gen = db.importGeneration(doc)!!
         val vector = FloatArray(512).apply { this[0] = 1f }
@@ -743,7 +746,13 @@ class RegressionTest {
                         val stream=java.io.DataInputStream(socket.getInputStream())
                         var size=0
                         while(true) {
-                            val header=stream.readLine().orEmpty()
+                            val header=buildString {
+                                while(true) {
+                                    val ch=stream.readUnsignedByte().toChar()
+                                    if(ch=='\n') break
+                                    if(ch!='\r') append(ch)
+                                }
+                            }
                             if(header.isEmpty()) break
                             if(header.startsWith("Content-Length:",true)) size=header.substringAfter(':').trim().toInt()
                         }

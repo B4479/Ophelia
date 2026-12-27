@@ -26,10 +26,17 @@ android {
         applicationId = "io.dsh.localkb"
         minSdk = 29
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.5.1"
-        ndk {
-            abiFilters += listOf("arm64-v8a")
+        versionCode = 10
+        versionName = "0.5.2"
+    }
+
+    // Independent APKs keep mobile downloads free of desktop native libraries.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = false
         }
     }
 
@@ -46,7 +53,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro")
             signingConfig = if (keystorePropsFile.exists()) signingConfigs.getByName("release") else null
             versionNameSuffix = ""
         }
@@ -87,14 +95,13 @@ android {
 dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.activity:activity-compose:1.9.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.0")
-    implementation("androidx.work:work-runtime-ktx:2.9.0")
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.work:work-runtime:2.10.1")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.0")
 
-    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
@@ -103,6 +110,12 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    // Keep PDFBox's provider, public-key and utility modules on the same Android-compatible release.
+    constraints {
+        for (module in listOf("bcprov", "bcpkix", "bcutil")) {
+            implementation("org.bouncycastle:$module-jdk15to18:1.87")
+        }
+    }
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

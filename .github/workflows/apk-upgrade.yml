@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Candidate release tag (leave blank to verify only the v0.5.0 fixture)
+        description: Candidate release tag (leave blank to verify only the v0.5.1 fixture)
         type: string
         required: false
 permissions:
@@ -21,8 +21,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The API 29 x86_64 system image lacks ARM64 translation.
-        api: [30, 35]
+        include:
+          - api: 29
+            abi: x86_64
+          - api: 30
+            abi: arm64-v8a
+          - api: 35
+            abi: arm64-v8a
     runs-on: ubuntu-24.04
     timeout-minutes: 22
     steps:
@@ -33,11 +38,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED: ${{ inputs.tag }}
+          ABI: ${{ matrix.abi }}
         run: |
           set -euo pipefail
           tag=$REQUESTED
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then tag=${GITHUB_REF_NAME#verify/}; fi
-          versions=(v0.5.0)
+          versions=()
+          if [[ "$ABI" == arm64-v8a ]]; then versions+=(v0.5.1); fi
           if [[ -n "$tag" ]]; then
             [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
             versions+=("$tag")
@@ -47,22 +54,28 @@ jobs:
           for v in "${versions[@]}"; do
             folder="$RUNNER_TEMP/$v"
             mkdir -p "$folder"
-            for name in SHA256SUMS "Ophelia-$v-arm64-v8a.apk" SOURCE-COMMIT.txt; do
+            apk="Ophelia-$v-$ABI.apk"
+            for name in SHA256SUMS "$apk" SOURCE-COMMIT.txt; do
               id=$(jq -er --arg tag "$v" --arg file "$name" '.[] | select(.tag_name==$tag) | .assets[] | select(.name==$file) | .id' "$RUNNER_TEMP/releases.json")
               gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$id" > "$folder/$name"
             done
-            (cd "$folder" && sha256sum -c SHA256SUMS)
+            expected=$(awk -v target="$apk" '$2 == target { print $1 }' "$folder/SHA256SUMS")
+            [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+            test "$(sha256sum "$folder/$apk" | cut -d' ' -f1)" = "$expected"
+            if [[ "$v" == "$tag" ]]; then python3 tools/verify_apk.py "$folder/$apk" "$ABI"; fi
           done
           if [[ -n "$tag" ]]; then
             test "$(tr -d '\r\n' < "$RUNNER_TEMP/$tag/SOURCE-COMMIT.txt")" = "$GITHUB_SHA"
           fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
-      - name: Install the API ${{ matrix.api }} system image
+      - if: matrix.abi == 'arm64-v8a' || env.TAG != ''
+        name: Install the API ${{ matrix.api }} system image
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           sdkmanager 'platform-tools' 'emulator' 'system-images;android-${{ matrix.api }};google_apis;x86_64'
-      - name: Test offline document import and signed upgrade on API ${{ matrix.api }}
+      - if: matrix.abi == 'arm64-v8a' || env.TAG != ''
+        name: Test offline document import and signed upgrade on API ${{ matrix.api }}
         env:
           ANDROID_USER_HOME: ${{ runner.temp }}/ophelia
           ANDROID_AVD_HOME: ${{ runner.temp }}/ophelia/avd
@@ -91,8 +104,10 @@ jobs:
           adb shell wm size 1080x2220
           adb shell wm density 360
           adb shell settings put secure show_ime_with_hard_keyboard 0
-          args=("$RUNNER_TEMP/v0.5.0/Ophelia-v0.5.0-arm64-v8a.apk")
+          abi=${{ matrix.abi }}
+          args=("$RUNNER_TEMP/v0.5.1/Ophelia-v0.5.1-arm64-v8a.apk")
+          if [[ "$abi" == x86_64 ]]; then args=(-); fi
           if [[ -n "$TAG" ]]; then
-            args+=("$RUNNER_TEMP/$TAG/Ophelia-$TAG-arm64-v8a.apk" "${TAG#v}")
+            args+=("$RUNNER_TEMP/$TAG/Ophelia-$TAG-$abi.apk" "${TAG#v}")
           fi
           python3 tools/upgrade_smoke.py "${args[@]}"

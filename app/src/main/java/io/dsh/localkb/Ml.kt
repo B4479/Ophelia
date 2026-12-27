@@ -139,7 +139,7 @@ class Embedder(context: Context, modelAsset: String = "bge-small-zh-v1.5.onnx") 
             }
             session.run(inputs).use { result ->
                 val value = result.get(0).value
-                return pool(value, n)
+                return pool(value)
             }
         } finally {
             inputs.values.forEach { it.close() }
@@ -147,7 +147,7 @@ class Embedder(context: Context, modelAsset: String = "bge-small-zh-v1.5.onnx") 
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun pool(value: Any, seqLen: Int): FloatArray {
+    private fun pool(value: Any): FloatArray {
         val vec: FloatArray = when (value) {
             is Array<*> -> {
                 val first = value[0]

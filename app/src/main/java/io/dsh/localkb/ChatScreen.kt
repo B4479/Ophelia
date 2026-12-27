@@ -24,15 +24,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.CallSplit
-import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.CallSplit
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.LibraryBooks
+import androidx.compose.material.icons.automirrored.filled.LibraryBooks
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
@@ -40,7 +40,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -116,16 +116,16 @@ fun ChatScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var chatBg by remember { mutableStateOf<String?>(null) }
-    var bgBlur by remember { mutableStateOf(8f) }
-    var bgDim by remember { mutableStateOf(60f) }
+    var bgBlur by remember { mutableFloatStateOf(8f) }
+    var bgDim by remember { mutableFloatStateOf(60f) }
     var showBgDialog by remember { mutableStateOf(false) }
     var showLorePicker by remember { mutableStateOf(false) }
     var assistantAvatarPath by remember { mutableStateOf<String?>(null) }
     var pendingImage by remember { mutableStateOf<String?>(null) }
     var pendingDocPath by remember { mutableStateOf<String?>(null) }
     var pendingDocName by remember { mutableStateOf<String?>(null) }
-    var pendingDocChars by remember { mutableStateOf(0) }
-    var pendingDocFull by remember { mutableStateOf(0) }
+    var pendingDocChars by remember { mutableIntStateOf(0) }
+    var pendingDocFull by remember { mutableIntStateOf(0) }
     var pendingDocText by remember { mutableStateOf<String?>(null) }
     var docBusy by remember { mutableStateOf(false) }
     var attachMenu by remember { mutableStateOf(false) }
@@ -276,7 +276,7 @@ fun ChatScreen(
     var genParams by remember { mutableStateOf(GenParams()) }
     var showMemoryDialog by remember { mutableStateOf(false) }
     var memSummary by remember { mutableStateOf<ChatSummary?>(null) }
-    var memCount by remember { mutableStateOf(0) }
+    var memCount by remember { mutableIntStateOf(0) }
     var memBusy by remember { mutableStateOf(false) }
     var currentLoreName by remember { mutableStateOf<String?>(null) }
     var currentLoreIds by remember { mutableStateOf(listOf<Long>()) }
@@ -620,7 +620,7 @@ fun ChatScreen(
         val result = if (provider == "local") {
             val localModel = requireNotNull(ModelPrefs.localModel(selected))
             val reply = withContext(Dispatchers.IO) {
-                LocalLlm.chat(context, system, history, userText, maxTokens = gp.maxTokens,
+                LocalLlm.chat(system, history, userText, maxTokens = gp.maxTokens,
                     temperature = gp.temperature.toFloat(), modelFile = Catalog.file(context, localModel), params = gp,
                     passages = included, attachment = attachment,
                     onPacked = { included=it.included; clipped=it.attachmentClipped; validate(); showEvidence(included) },
@@ -829,7 +829,7 @@ fun ChatScreen(
                         }
                         val localFile = ModelPrefs.localModel(chatSel)?.let { Catalog.file(context, it) }
                         if(!localCancel.get() && (cfg==null || db.getSetting("allowed_cloud_"+ModelPrefs.cloudId(chatSel))==cfg.baseUrl))
-                            ChatSummarizer.maybeSummarize(context, db, row, prov, cfg, localFile)
+                            ChatSummarizer.maybeSummarize(db, row, prov, cfg, localFile)
                     }
                 }
                 if (messages.size > 150) reloadMessages()
@@ -926,7 +926,7 @@ fun ChatScreen(
                     modifier = Modifier.padding(horizontal = 20.dp)
                 )
                 Spacer(Modifier.height(20.dp))
-                DrawerAction("新对话", Icons.Filled.Chat) { showNewChatMenu = true }
+                DrawerAction("新对话", Icons.AutoMirrored.Filled.Chat) { showNewChatMenu = true }
                 DrawerAction("新工作任务", Icons.Filled.Work) { newTask() }
                 Spacer(Modifier.height(14.dp))
                 HorizontalDivider(color = AppColors.divider)
@@ -1024,7 +1024,7 @@ fun ChatScreen(
                     actions = {
                         IconButton(onClick = {
                             if(!sending) onBack() else notice="请先停止生成"
-                        }) { Icon(Icons.Filled.LibraryBooks, "知识库", tint = ChAccent) }
+                        }) { Icon(Icons.AutoMirrored.Filled.LibraryBooks, "知识库", tint = ChAccent) }
                         Box {
                             IconButton(onClick = { menuOpen = true }) {
                                 Icon(Icons.Filled.MoreVert, "会话设置", tint = AppColors.text)
@@ -1306,7 +1306,7 @@ fun ChatScreen(
                                     }
                                     if (open) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            ActionIcon(Icons.Filled.VolumeUp, "朗读") {
+                                            ActionIcon(Icons.AutoMirrored.Filled.VolumeUp, "朗读") {
                                                 if (tts.speaking) {
                                                     tts.stop()
                                                 } else {
@@ -1336,7 +1336,7 @@ fun ChatScreen(
                                             }
                                             }
                                             ActionIcon(Icons.Filled.Delete, "删除") { deleteTarget = m }
-                                            ActionIcon(Icons.Filled.CallSplit, "分支") {
+                                            ActionIcon(Icons.AutoMirrored.Filled.CallSplit, "分支") {
                                                 if (!sending) branchFrom(m)
                                             }
                                             ActionIcon(Icons.Filled.Edit, "修改") {
@@ -1460,7 +1460,7 @@ fun ChatScreen(
                                             Llm.Config(it.baseUrl, it.apiKey, it.model)
                                         }
                                         val localFile = ModelPrefs.localModel(chatSel)?.let { Catalog.file(context, it) }
-                                        ChatSummarizer.summarizeNow(context, db, cr, provider, cfg, localFile)
+                                        ChatSummarizer.summarizeNow(db, cr, provider, cfg, localFile)
                                     }
                                     memSummary = db.latestSummary(cr.id)
                                 }
@@ -1475,7 +1475,7 @@ fun ChatScreen(
                             }
                         }) { Text("清空摘要", color = AppColors.muted, fontSize = 13.sp) }
                     }
-                    Divider(color = AppColors.divider)
+                    HorizontalDivider(color = AppColors.divider)
                     Spacer(Modifier.height(8.dp))
                     Text("长记忆", color = AppColors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                     Text("$memCount 条（最近 6 条不参与召回）", color = AppColors.muted, fontSize = 12.sp)

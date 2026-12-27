@@ -6,9 +6,11 @@
 
 1. 使用 JDK 17、Python 3.11+ 和 README 中指定的 SDK/NDK/CMake。
 2. 执行 tools/fetch_native.py；不要使用任意最新 llama.cpp。
-3. 运行 gradlew :app:testDebugUnitTest :app:assembleRelease 及 Python tests。
-4. 用已备份的同一发布私钥签名，执行 apksigner verify、zipalign -c -P 16 4、tools/verify_apk.py。
-5. 发布签名 APK、SHA256SUMS、签名证书指纹和源码提交号，保留发布说明。
+3. 运行 README 的单元测试、Debug 与 Release Lint、双架构构建、Python 测试和原生流式文本边界检查。
+4. 用已备份的同一发布私钥分别签名，执行 apksigner verify、zipalign -c -P 16 4 和 tools/verify_apk.py。校验脚本的第二个参数填写 arm64-v8a 或 x86_64，以检查 ELF 架构、五个本机库、必需的 PDF 与 ONNX 类和 EST 模块移除情况。
+5. 在草稿中上传两份签名 APK 和包含两行摘要的 SHA256SUMS，以及 SIGNATURE.txt、NATIVE-ALIGNMENT.json、SOURCE-COMMIT.txt 和 RELEASE-NOTES.md。
+6. 运行 apk-upgrade.yml 并填写候选标签。核对工作流对应的提交号，等待 Android 10 新装和 Android 11、15 从 v0.5.1 覆盖升级全部通过。标签留空仅检查旧版导入。
+7. 确认候选构建和安装检查成功后公开发布。复核标签指向、公开下载内容和证书。下一版发布前将基准包更新为上个正式版本。
 
 keystore.properties 和所有私钥都必须留在仓库外或被忽略，密码不要传入日志或明文工作流。
 Android 10+ 的 APK 可使用 v2/v3 签名，无需 v1。

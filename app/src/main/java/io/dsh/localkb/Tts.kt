@@ -1,6 +1,7 @@
 package io.dsh.localkb
 
 import android.content.Context
+import android.content.res.AssetManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -19,7 +20,7 @@ import java.io.File
 import java.util.zip.ZipInputStream
 
 /** 声音包（一个目录 = 一种音色 / 一种语气）。 */
-data class TtsVoice(val id: String, val name: String, val dir: File)
+data class TtsVoice(val id: String, val name: String, val dir: File, val owned: Boolean = true)
 
 object TtsAssets {
     private val FILES = listOf("charmap.txt", "p2s.txt", "phrases.txt", "poly.txt", "syl.txt", "symbols.txt")
@@ -27,14 +28,14 @@ object TtsAssets {
     @Volatile
     private var cached: File? = null
 
-    fun ensure(context: Context): File {
-        cached?.let { if (File(it, "symbols.txt").exists()) return it }
-        val dir = File(context.filesDir, "tts")
+    fun ensure(filesDir: File, assets: AssetManager): File {
+        val dir = File(filesDir, "tts")
+        cached?.let { if (dir == it && File(it, "symbols.txt").exists()) return it }
         if (!dir.exists()) dir.mkdirs()
         for (n in FILES) {
             val out = File(dir, n)
             if (out.exists() && out.length() > 0) continue
-            context.assets.open("tts/$n").use { input ->
+            assets.open("tts/$n").use { input ->
                 out.outputStream().use { input.copyTo(it) }
             }
         }
@@ -54,15 +55,20 @@ object TtsVoices {
     /** 只接受真正可读的完整声音包（共享目录里的包对我们是不可读的，要过滤掉）。 */
     private fun isUsable(dir: File): Boolean = VoicePackValidator.errors(dir).isEmpty()
 
-    fun list(context: Context): List<TtsVoice> {
-        val roots = mutableListOf(voicesRoot(context))
-        runCatching {
-            File("/sdcard/Android/media/com.moe.gsvtts/voices").let { if (it.isDirectory) roots.add(it) }
+    // Preserve older voice packs only when the system already grants read access.
+    // Never request broad storage access, and never delete from either shared root.
+    fun roots(context: Context): List<File> = buildList {
+        add(voicesRoot(context))
+        val shared = context.primarySharedRoot()
+        if (shared != null) {
+            add(File(shared, "Android/media/com.moe.gsvtts/voices"))
+            add(File(shared, "LocalKB/voices"))
         }
-        runCatching {
-            File("/sdcard/LocalKB/voices").let { if (it.isDirectory) roots.add(it) }
-        }
+    }
 
+    fun list(context: Context): List<TtsVoice> = list(roots(context))
+
+    internal fun list(roots: List<File>): List<TtsVoice> {
         val out = ArrayList<TtsVoice>()
         for (root in roots) {
             val dirs = runCatching { root.listFiles { f -> f.isDirectory } }.getOrNull() ?: continue
@@ -73,7 +79,7 @@ object TtsVoices {
                         .firstOrNull { it.startsWith("name=") }?.substringAfter("=")?.trim()
                 }.getOrNull()?.takeIf { it.isNotEmpty() } ?: d.name
                 if (out.none { it.dir.absolutePath == d.absolutePath }) {
-                    out.add(TtsVoice(d.name, name, d))
+                    out.add(TtsVoice(d.name, name, d, owned = root == roots.first()))
                 }
             }
         }
@@ -83,9 +89,10 @@ object TtsVoices {
     /** 从 zip 导入一个声音包（压缩包内任意层级含 meta.properties 即可）。 */
     fun importZip(context: Context, uri: Uri, onProgress: (String) -> Unit = {}): Result<TtsVoice> = runCatching {
         val root = voicesRoot(context)
-        val tmp = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "voice-import-").toFile()
+        val tmp = java.nio.file.Files.createTempDirectory(context.noBackupFilesDir.toPath(), "voice-import-").toFile()
         try {
             var total = 0L
+            var checkedUntil = 0L
             var count = 0
             val seen = HashSet<String>()
             val buffer = ByteArray(65536)
@@ -106,7 +113,10 @@ object TtsVoices {
                                     if (n < 0) break
                                     total += n
                                     require(total <= 8L * 1024 * 1024 * 1024) { "声音包解压后超过 8 GiB" }
-                                    require(tmp.usableSpace > 32L * 1024 * 1024) { "存储空间不足" }
+                                    if (total > checkedUntil) {
+                                        StorageBudget.requireBytes(context, tmp, n + 4 * StorageBudget.MIB, 32 * StorageBudget.MIB)
+                                        checkedUntil = total + 4 * StorageBudget.MIB
+                                    }
                                     out.write(buffer, 0, n)
                                 }
                             }
@@ -130,7 +140,10 @@ object TtsVoices {
         } finally { tmp.deleteRecursively() }
     }
 
-    fun delete(voice: TtsVoice): Boolean = runCatching { voice.dir.deleteRecursively() }.getOrDefault(false)
+    internal fun delete(voice: TtsVoice, appRoot: File): Boolean = runCatching {
+        voice.owned && voice.dir.canonicalFile.parentFile == appRoot.canonicalFile &&
+            !java.nio.file.Files.isSymbolicLink(voice.dir.toPath()) && voice.dir.deleteRecursively()
+    }.getOrDefault(false)
 }
 
 /**
@@ -138,7 +151,10 @@ object TtsVoices {
  * 把文本切成 ≤40 字的句子，生产者逐句合成、消费者逐句播放；
  * 合成下一句的同时播放当前句，首句合成完即可出声。
  */
-class TtsPlayer(private val context: Context) {
+class TtsPlayer(context: Context) {
+    private val filesDir = context.applicationContext.filesDir
+    private val assets = context.applicationContext.assets
+    private val voiceRoots = TtsVoices.roots(context.applicationContext)
     private val playbackMutex = kotlinx.coroutines.sync.Mutex()
     private val generation = java.util.concurrent.atomic.AtomicLong()
     @Volatile private var closed = false
@@ -172,7 +188,7 @@ class TtsPlayer(private val context: Context) {
         val key = voice.dir.absolutePath
         engine?.let { if (engineDir == key && it.loaded) return it }
         engine?.close()
-        val e = GsvEngine(voice.dir, TtsAssets.ensure(context))
+        val e = GsvEngine(voice.dir, TtsAssets.ensure(filesDir, assets))
         e.load()
         if (!e.loaded) error("引擎加载失败：${voice.name}")
         engine = e
@@ -195,7 +211,7 @@ class TtsPlayer(private val context: Context) {
             kotlinx.coroutines.coroutineScope {
             if (request != generation.get()) return@coroutineScope
             try {
-                val v = voice ?: TtsVoices.list(context).firstOrNull() ?: run {
+                val v = voice ?: TtsVoices.list(voiceRoots).firstOrNull() ?: run {
                     status = "没有可用的声音包"
                     return@coroutineScope
                 }
@@ -348,7 +364,7 @@ class TtsPlayer(private val context: Context) {
         return playbackMutex.withLock {
             if (engineDir == voice.dir.absolutePath) { engine?.close(); engine = null; engineDir = null }
             synchronized(cache) { cache.clear() }
-            TtsVoices.delete(voice)
+            TtsVoices.delete(voice, voiceRoots.first())
         }
     }
 

@@ -25,7 +25,8 @@ object AmbienceStore {
 
     /** 主目录：/sdcard/Android/media/<pkg>/ambience（可用 U 盘/文件管理器直接放素材）。 */
     fun root(context: Context): File {
-        val media = runCatching { context.getExternalMediaDirs()?.firstOrNull() }.getOrNull()
+        val media = context.primarySharedRoot()?.let { File(it, "Android/media/${context.packageName}") }
+            ?.takeIf { it.isDirectory || it.mkdirs() }
         val base = File(media ?: (context.getExternalFilesDir(null) ?: context.filesDir), "ambience")
         if (!base.exists()) base.mkdirs()
         return base
@@ -62,12 +63,13 @@ object AmbienceStore {
 /**
  * 情境声播放器：MediaPlayer 循环播放，支持音量与「说话时压低」（ducking）。
  */
-class AmbienceEngine(private val context: Context) {
+class AmbienceEngine {
 
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.Main + job)
     private var player: MediaPlayer? = null
     private var fadeJob: Job? = null
+    private var appliedVolume = 0f
 
     @Volatile
     var current: AmbienceScene? = null
@@ -108,18 +110,18 @@ class AmbienceEngine(private val context: Context) {
         stop()
         runCatching {
             val mp = MediaPlayer()
+            player = mp
             mp.setDataSource(track.absolutePath)
             mp.isLooping = true
             mp.setVolume(0f, 0f)
             mp.prepare()
+            appliedVolume = 0f
             mp.start()
-            player = mp
             playing = true
             Log.i("Ambience", "play ${track.name} volume=${effective(volume, ducked)}")
             fadeTo(effective(volume, ducked), 600)
         }.onFailure {
-            playing = false
-            player = null
+            stop()
         }
     }
 
@@ -145,19 +147,17 @@ class AmbienceEngine(private val context: Context) {
         val mp = player ?: return
         fadeJob?.cancel()
         fadeJob = scope.launch {
-            val start = runCatching { volumeOf(mp) }.getOrDefault(target)
+            // The target already includes the new volume and ducking settings.
+            // Keep the last successful level so an interrupted fade continues smoothly.
+            val start = appliedVolume
             val steps = (ms / 30).coerceAtLeast(1)
             for (i in 1..steps) {
                 val v = start + (target - start) * i / steps
-                runCatching { mp.setVolume(v, v) }
+                if (player !== mp) return@launch
+                runCatching { mp.setVolume(v, v) }.onSuccess { appliedVolume = v }
                 delay(30)
             }
         }
-    }
-
-    private fun volumeOf(mp: MediaPlayer): Float {
-        // MediaPlayer 没有 getVolume()，用我们的期望值近似
-        return effective(volume, ducked)
     }
 
     fun close() {

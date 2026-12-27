@@ -1,19 +1,18 @@
 package io.dsh.localkb
 
-import android.content.Context
 import java.io.File
 
 object ChatSummarizer {
     const val KEEP_RECENT = 12
     const val MIN_NEW = 8
 
-    fun summarizeNow(context: Context, db: Db, chat: ChatRow, provider: String,
-        cfg: Llm.Config?, localFile: File?): String? = summarize(context, db, chat, provider, cfg, localFile, 1)
+    fun summarizeNow(db: Db, chat: ChatRow, provider: String,
+        cfg: Llm.Config?, localFile: File?): String? = summarize(db, chat, provider, cfg, localFile, 1)
 
-    fun maybeSummarize(context: Context, db: Db, chat: ChatRow, provider: String,
-        cfg: Llm.Config?, localFile: File?): String? = summarize(context, db, chat, provider, cfg, localFile, MIN_NEW)
+    fun maybeSummarize(db: Db, chat: ChatRow, provider: String,
+        cfg: Llm.Config?, localFile: File?): String? = summarize(db, chat, provider, cfg, localFile, MIN_NEW)
 
-    private fun summarize(context: Context, db: Db, chat: ChatRow, provider: String,
+    private fun summarize(db: Db, chat: ChatRow, provider: String,
         cfg: Llm.Config?, localFile: File?, minimum: Int): String? {
         if(chat.mode=="work" || (provider=="cloud" && (cfg==null || cfg.apiKey.isBlank()))) return null
         // A prior summary may itself contain offline material.
@@ -35,7 +34,7 @@ object ChatSummarizer {
             else "把对话整理为300字以内前情摘要，保留人物关系与关键事件。不要编造。"
         val summary = if (provider == "local") {
             if (localFile == null || !localFile.isFile) return null
-            LocalLlm.chat(context, system, emptyList(), input, maxTokens = 320, modelFile = localFile).getOrNull()
+            LocalLlm.chat(system, emptyList(), input, maxTokens = 320, modelFile = localFile).getOrNull()
         } else {
             if (cfg == null) return null
             Llm.chat(cfg, system, emptyList(), input, temperature = 0.3).getOrNull()

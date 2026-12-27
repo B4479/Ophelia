@@ -42,7 +42,7 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             if (doc.status == "ready") return@withContext Result.success()
             var chars = doc.chars
             val job = kotlinx.coroutines.currentCoroutineContext()
-            try {
+            val indexedDoc = try {
                 db.importStatus(docId, generation, "parsing")
                 val embedder = runCatching { EmbedderHolder.get(applicationContext) }.getOrNull()
                 var method = "原文"
@@ -66,8 +66,10 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                     if (!db.commitImportPage(docId,generation,page,total,chars,items,text,method,offsets))
                         throw kotlinx.coroutines.CancellationException("导入已替换或文档已删除")
                 }
-                db.transaction { sql ->
-                    if(db.importGeneration(docId)!=generation) return@transaction
+                val target=db.transaction { sql ->
+                    if(db.importGeneration(docId)!=generation) return@transaction null
+                    val original=sql.rawQuery("SELECT original FROM index_rebuild WHERE stage=?",arrayOf(docId.toString()))
+                        .use { if(it.moveToFirst()) it.getLong(0) else docId }
                     val complete = sql.rawQuery("""SELECT 1 FROM doc WHERE id=? AND pages=pages_done
                         AND pages=(SELECT COUNT(*) FROM source_unit WHERE doc_id=doc.id)
                         AND EXISTS(SELECT 1 FROM chunk WHERE doc_id=doc.id)""",arrayOf(docId.toString())).use { it.moveToFirst() }
@@ -76,8 +78,9 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                         arrayOf(if(embedder==null) "keyword" else Library.PROFILE,docId))
                     db.importStatus(docId,generation,if(chars>0) "ready" else "empty",
                         when { chars==0 -> "没有可读取的文字"; embedder==null -> "仅关键词检索，可重建"; else -> "" })
+                    original
                 }
-                Result.success()
+                target.takeIf { embedder!=null && chars>0 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 db.importStatus(docId, generation, "paused")
                 throw cancelled
@@ -86,13 +89,43 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 val permanent = error is java.io.FileNotFoundException ||
                     error is java.util.zip.ZipException || error is IllegalArgumentException
                 db.importStatus(docId, generation, if (permanent || runAttemptCount >= 3) "failed" else "paused",error.message ?: "解析失败")
-                if (permanent || runAttemptCount >= 3) Result.failure() else Result.retry()
+                return@withContext if (permanent || runAttemptCount >= 3) Result.failure() else Result.retry()
             }
+            // Optional acceleration runs only after the document is committed. A
+            // cancellation here must never mark a completed import as paused.
+            if(indexedDoc!=null)
+                VectorBlocks.prepare(db,indexedDoc) { job.isActive && !isStopped && !DataBackup.busy }
+            Result.success()
         } finally { db.close(); slots.release() }
     }
 }
 
+/** A manual resume must not keep the document screen open for a large library. */
+class SearchIndexWorker(context:Context,params:WorkerParameters):CoroutineWorker(context,params) {
+    override suspend fun doWork():Result=withContext(Dispatchers.IO) {
+        val kb=inputData.getLong("kb",-1L)
+        if(kb<=0) return@withContext Result.failure()
+        if(DataBackup.busy) return@withContext Result.retry()
+        val job=kotlinx.coroutines.currentCoroutineContext()
+        val db=Db(applicationContext)
+        try {
+            VectorBlocks.prepare(db,kb=kb) { job.isActive && !isStopped && !DataBackup.busy }
+            if(DataBackup.busy) Result.retry() else Result.success()
+        } finally { db.close() }
+    }
+}
+
 object ImportQueue {
+
+    fun setAcceleration(context:Context,db:Db,kb:Long,enabled:Boolean) {
+        val manager=WorkManager.getInstance(context)
+        val name="search_index_$kb"
+        VectorBlocks.setEnabled(db,kb,enabled)
+        if(enabled) {
+            val request=OneTimeWorkRequestBuilder<SearchIndexWorker>().setInputData(workDataOf("kb" to kb)).build()
+            manager.enqueueUniqueWork(name,ExistingWorkPolicy.KEEP,request)
+        } else manager.cancelUniqueWork(name)
+    }
 
     fun digest(input: java.io.InputStream, output: java.io.OutputStream?=null): String {
         val hash = java.security.MessageDigest.getInstance("SHA-256")
@@ -220,6 +253,7 @@ object ImportQueue {
             enqueueWork(context,d.id,gen,true)
         }
         Hybrid.prepare(db)
+        VectorBlocks.prepare(db) { !DataBackup.busy }
         db.listKbs().forEach { kb ->
             for (e in Library.editions(db,kb.id).values.filter { it.fingerprint.isEmpty() }) {
                 val f=db.docById(e.id)?.srcPath?.let { File(it) } ?: continue

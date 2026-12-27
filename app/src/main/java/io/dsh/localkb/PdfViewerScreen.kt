@@ -33,11 +33,10 @@ private val VMuted: Color get() = AppColors.muted
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PdfViewerScreen(db: Db, docId: Long, initialPage: Int, onBack: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
     val doc = remember(docId) { db.docById(docId) }
-    var page by remember(docId) { mutableStateOf((initialPage - 1).coerceAtLeast(0)) }
+    var page by remember(docId) { mutableIntStateOf((initialPage - 1).coerceAtLeast(0)) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var pageCount by remember { mutableStateOf(0) }
+    var pageCount by remember { mutableIntStateOf(0) }
     var extractedText by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 

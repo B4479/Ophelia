@@ -40,8 +40,20 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
     var status by remember { mutableStateOf("") }
     var tab by remember { mutableIntStateOf(0) }
     var query by remember { mutableStateOf("") }
-    var review by remember { mutableStateOf("") }
     var refresh by remember { mutableIntStateOf(0) }
+    var showAcceleration by remember(kb.id) { mutableStateOf(false) }
+    var vocabulary by remember(kb.id) { mutableStateOf<Synonyms.Vocabulary?>(null) }
+    var vocabularyOpen by remember(kb.id) { mutableStateOf(false) }
+    if(vocabularyOpen) vocabulary?.let { initial ->
+        SynonymEditor(db,kb,initial) { saved ->
+            vocabularyOpen=false
+            if(saved!=null) {
+                vocabulary=saved
+                status="同义词已更新，下次搜索生效"
+            }
+        }
+    }
+    var review by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf(emptyList<Triple<Long,String,String>>()) }
     var archived by remember { mutableStateOf(false) }
     fun task(label:String,block:()->String) {
@@ -54,7 +66,22 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
             finally { busy=false;refresh++ }
         }
     }
-    LaunchedEffect(refresh) {
+    if(showAcceleration) AccelerationDialog(db,kb,close={showAcceleration=false}) { enable ->
+        showAcceleration=false
+        task(if(enable) "正在补建检索加速数据…" else "正在清理检索加速数据…") {
+            ImportQueue.setAcceleration(context,db,kb.id,enable)
+            if(enable) {
+                val info=VectorBlocks.status(db,kb.id)
+                when {
+                    info.ready==info.total -> "检索加速已开启"
+                    !info.enoughSpace -> "已开启，可用空间较少，暂时使用原始向量检索"
+                    else -> "已安排后台补建，完成前仍可正常搜索"
+                }
+            } else "已关闭加速，清出的空间可供数据库复用"
+        }
+    }
+    LaunchedEffect(kb.id,refresh) {
+        vocabulary=withContext(Dispatchers.IO) { Synonyms.load(db,kb.id) }
         do {
             val rows=withContext(Dispatchers.IO) {db.listDocs(kb.id) to Library.editions(db,kb.id)}
             docs=rows.first
@@ -63,6 +90,16 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
             if(editions.values.none { it.rebuilding } && docs.none { it.status in listOf("queued","parsing","embedding","copying","paused") }) break
             kotlinx.coroutines.delay(1200)
         } while(true)
+    }
+    val filtered=remember(docs,editions,query,kind,archived,vocabulary) {
+        val plan=vocabulary?.let { Synonyms.plan(it,query) }
+        docs.filter { d ->
+            val e=editions[d.id]
+            (kind.isBlank() || d.kind==kind) && (archived || e?.archived!=true) &&
+                (query.isBlank() || listOfNotNull(d.name,e?.version,e?.tags,e?.date).any {
+                    it.contains(query,true) || plan!=null && plan.match(Hybrid.norm(it))!=null
+                })
+        }
     }
     val files=rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if(uris.isNotEmpty()) task("核对文件与重复项…") {
@@ -144,7 +181,13 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
                         TextButton(enabled=!busy,onClick={folder.launch(null)}) {Text("导入目录")}
                         Checkbox(recursive,{recursive=it});Text("含子目录",fontSize=12.sp,color=AppColors.text)
                     }
-                    OutlinedTextField(query,{query=it},Modifier.fillMaxWidth(),label={Text("筛选文件名、版本、标签或日期")},singleLine=true)
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                        OutlinedTextField(query,{query=it},Modifier.weight(1f),label={Text("筛选文档",maxLines=1)},
+                            placeholder={Text("名称、版本、标签、日期",maxLines=1)},
+                            singleLine=true)
+                        TextButton(enabled=!busy && vocabulary!=null,onClick={vocabularyOpen=true}){Text("同义词")}
+                        TextButton(enabled=!busy,onClick={showAcceleration=true}){Text("检索加速")}
+                    }
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
                         (listOf("")+docs.map { it.kind }.distinct()).forEach { format ->
                             TextButton(onClick={kind=format}) {Text((if(kind==format) "✓ " else "")+format.ifBlank { "全部类型" })}
@@ -163,10 +206,7 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
                     ToggleLine("显示历史版本",archived) {archived=it}
                     if(docs.isEmpty()) Text("导入后可以直接搜原文。支持 PDF、图片、Office 文档、电子书和纯文本。",color=AppColors.muted)
                 }
-                items(docs.filter { d ->
-                    val e=editions[d.id]
-                    (kind.isBlank() || d.kind==kind) && (archived || e?.archived!=true) && listOf(d.name,e?.version,e?.tags,e?.date).any { it?.contains(query,true)==true }
-                },key={it.id}) { d ->
+                items(filtered,key={it.id}) { d ->
                     val e=editions[d.id]
                     val missing=d.srcPath?.let { File(it).isFile }!=true
                     val failed=d.status in listOf("empty","failed","paused")
@@ -330,4 +370,67 @@ fun ProjectScreen(db:Db,kb:Kb,start:(String)->Unit,back:()->Unit) {
         }) {Text("确认删除")}},dismissButton={TextButton(onClick={removing=null}){Text("取消")}})
     }
     reader?.let { (id,page) -> SourceReader(db,id,page) {reader=null} }
+}
+
+@Composable
+private fun SynonymEditor(db:Db,kb:Kb,vocabulary:Synonyms.Vocabulary,close:(Synonyms.Vocabulary?)->Unit) {
+    var builtIn by remember { mutableStateOf(vocabulary.enabled) }
+    var groups by remember { mutableStateOf(vocabulary.custom) }
+    var problem by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    val scope=rememberCoroutineScope()
+    AlertDialog(onDismissRequest={if(!saving) close(null)},title={Text("同义词 · "+kb.name,maxLines=2)},
+        text={ Column(Modifier.verticalScroll(rememberScrollState())) {
+            ToggleLine("使用内置同义词",builtIn){ if(!saving) builtIn=it }
+            Text("例如搜索「西红柿」也能找到「番茄」。引号内的原词和带数字的编号不做同义词扩展。",fontSize=13.sp)
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(value=groups,onValueChange={ groups=it; problem="" },
+                label={Text("本库自定义词组")},enabled=!saving,
+                placeholder={Text("星舟计划=星舟项目\n研发部=技术研发中心")},
+                minLines=3,maxLines=7,modifier=Modifier.fillMaxWidth())
+            Text("每行一组，用等号连接 2 至 6 个词。自定义词组优先，仅在这个库内生效，无需重建索引。",fontSize=12.sp)
+            if(problem.isNotEmpty()) Text(problem,color=AppColors.danger,fontSize=13.sp)
+        } },
+        confirmButton={TextButton(enabled=!saving,onClick={
+            saving=true
+            scope.launch {
+                try {
+                    val value=Synonyms.Vocabulary(builtIn,groups.trim())
+                    withContext(Dispatchers.IO) { Synonyms.save(db,kb.id,value) }
+                    close(value)
+                } catch(e:Exception) { problem=e.message ?: "无法保存，请重试" }
+                finally { saving=false }
+            }
+        }){Text("保存")}},
+        dismissButton={TextButton(enabled=!saving,onClick={close(null)}){Text("取消")}})
+}
+
+@Composable
+private fun AccelerationDialog(db:Db,kb:Kb,close:()->Unit,apply:(Boolean)->Unit) {
+    val context=LocalContext.current
+    var status by remember(kb.id) { mutableStateOf<VectorBlocks.Status?>(null) }
+    var failed by remember(kb.id) { mutableStateOf(false) }
+    LaunchedEffect(kb.id) {
+        runCatching { withContext(Dispatchers.IO) { VectorBlocks.status(db,kb.id) } }
+            .onSuccess { status=it }.onFailure { failed=true }
+    }
+    AlertDialog(onDismissRequest=close,title={Text("检索加速 · "+kb.name,maxLines=2)},
+        text={ Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            val info=status
+            if(info==null) Text(if(failed) "读取失败，请稍后重试" else "正在统计…")
+            else {
+                val used=android.text.format.Formatter.formatFileSize(context,info.bytes)
+                Text((if(info.enabled) "已开启" else "已关闭")+" · 加速数据 $used",color=AppColors.accent)
+                Text(if(info.total==0) "本库暂无带向量的文档。" else "已完成 ${info.ready} / ${info.total} 份语义文档。")
+                Text("加速数据仅保存在本机，不随备份导出。检索会用原始向量核对候选结果。",fontSize=14.sp)
+                Text("关闭时会清理本库加速数据，保留原文和语义搜索。空间留给数据库复用，系统显示的文件大小可能不变。",fontSize=14.sp)
+                if(!info.enoughSpace) Text("可用空间较少，已暂停创建新的加速数据。",color=AppColors.warn)
+                else if(info.enabled && info.ready<info.total)
+                    TextButton(onClick={apply(true)}) { Text("继续补建") }
+            }
+        } },
+        confirmButton={status?.let { info ->
+            TextButton(onClick={apply(!info.enabled)}) { Text(if(info.enabled) "关闭并清理" else "开启加速") }
+        }},
+        dismissButton={TextButton(onClick=close) { Text("返回") }})
 }

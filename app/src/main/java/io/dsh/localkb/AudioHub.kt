@@ -11,20 +11,14 @@ object AudioHub {
     @Volatile
     private var ttsInstance: TtsPlayer? = null
 
-    @Volatile
-    private var ambienceInstance: AmbienceEngine? = null
+    val ambience by lazy { AmbienceEngine() }
 
     fun tts(context: Context): TtsPlayer = ttsInstance ?: synchronized(this) {
         ttsInstance ?: TtsPlayer(context.applicationContext).also { ttsInstance = it }
     }
 
-    fun ambience(context: Context): AmbienceEngine = ambienceInstance ?: synchronized(this) {
-        ambienceInstance ?: AmbienceEngine(context.applicationContext).also { ambienceInstance = it }
-    }
-
     /** 由界面在启动时接线一次即可（重复调用无副作用）。 */
     fun link(context: Context) {
-        val a = ambience(context)
-        tts(context).onSpeakingChanged = { speaking -> a.duck(speaking) }
+        tts(context).onSpeakingChanged = { speaking -> ambience.duck(speaking) }
     }
 }

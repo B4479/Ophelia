@@ -21,7 +21,8 @@ object Knowledge {
         val follow=followup(question)
         val supplement=listOf(if(follow) hints else "", attachment.take(512)).filter { it.isNotBlank() }.joinToString(" ")
         val tops=db.listKbs().associate { it.id to it.topK }
-        val names=if(comparing) source.libraries.flatMap { db.listDocs(it) }.filter { it.id in source.docs }.associate { it.id to it.name } else emptyMap()
+        val docs=if(comparing) source.docs.toHashSet() else emptySet()
+        val names=if(comparing) source.libraries.flatMap { db.listDocs(it) }.filter { it.id in docs }.associate { it.id to it.name } else emptyMap()
         val empty=when {
             source.libraries.isEmpty() -> "未选择知识库，请先选择资料范围。"
             source.docs.isEmpty() -> "范围内暂无就绪文档，请检查勾选、导入进度和失败原因。"
@@ -80,7 +81,12 @@ object Knowledge {
                     .put("start",actual.position).put("end",actual.position+actual.text.length).put("quote",actual.text)
                     .put("candidates",found.rawCount).put("dense",h.dense.toDouble())
                     .put("score",h.score.toDouble()).put("match",when {
-                        h.signal==5 -> "已固定"; h.signal>=4 -> "原词"; h.keyword -> "关键词"; else -> "语义"
+                        h.signal==5 -> "已固定"
+                        h.signal>=4 -> "原词"
+                        h.synonym!=null && Synonyms.scheduleEvidence(found.query,h.synonym) -> "营业时段 · "+h.synonym
+                        h.synonym!=null -> "同义词 · "+h.synonym
+                        h.keyword -> "关键词"
+                        else -> "语义"
                     }).put("clip",when { !useful(h) -> "弱相关"; n==0 -> "未送入"; actual.text!=h.text -> "已截取"; else -> "" }))
             }
         }.toString()

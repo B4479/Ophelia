@@ -16,7 +16,8 @@ object ContextBuilder {
     fun excerpt(hit: Hit,query: String,limit: Int): Hit {
         val text=hit.text
         if(text.length<=limit) return hit
-        val focus=Hybrid.focus(text,query)
+        val focus=hit.synonym?.let { word -> Synonyms.focus(text,word,query) ?: Hybrid.focus(text,word) }
+            ?: Hybrid.focus(text,query)
         val center=focus?.first ?: 0
         if(focus!=null && focus.last-center+1>limit) return hit.copy(text="")
         var start=(center-limit/3).coerceIn(0,text.length-limit)

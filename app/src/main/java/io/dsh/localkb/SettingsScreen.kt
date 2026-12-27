@@ -55,13 +55,13 @@ fun SettingsScreen(db: Db, tts: TtsPlayer, onBack: () -> Unit, initialPage: Stri
         "voice" -> VoiceSettingsScreen(db, tts) { page = "root" }
         "sources" -> ModelSourcesScreen(db) { page = "root" }
         "model" -> ModelCenterScreen(db) { page = "root" }
-        "characters" -> CharacterScreen(db, tts) { page = "root" }
+        "characters" -> CharacterScreen(db) { page = "root" }
         "profile" -> ProfileScreen(db) { page = "root" }
         "backup" -> BackupScreen(db) { page = "root" }
         "logs" -> DebugLogScreen(db) { page = "root" }
         "theme" -> ThemeScreen(db) { page = "root" }
         "genparams" -> GlobalGenParamsScreen(db) { page = "root" }
-        else -> SettingsHome(db, tts, onBack) { page = it }
+        else -> SettingsHome(db, onBack) { page = it }
     }
 }
 
@@ -77,7 +77,7 @@ private fun themeSubtitle(): String {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsHome(db: Db, tts: TtsPlayer, onBack: () -> Unit, onOpen: (String) -> Unit) {
+private fun SettingsHome(db: Db, onBack: () -> Unit, onOpen: (String) -> Unit) {
     val context = LocalContext.current
     val voiceCount = remember { TtsVoices.list(context).size }
     var offline by remember { mutableStateOf(AppNetwork.offline(db)) }
@@ -281,12 +281,14 @@ private fun VoiceSettingsScreen(db: Db, tts: TtsPlayer, onBack: () -> Unit) {
                                 TextButton(onClick = { tts.speak("这是一段语音合成测试。", v) }) {
                                     Text("试听", fontSize = 12.sp, color = SAccent)
                                 }
-                                IconButton(onClick = {
+                                if (v.owned) IconButton(onClick = {
                                     scope.launch {
-                                        withContext(Dispatchers.IO) { tts.deleteVoice(v) }
+                                        val deleted = withContext(Dispatchers.IO) { tts.deleteVoice(v) }
+                                        if (!deleted) msg = "无法删除该声音包"
                                         voices = TtsVoices.list(context)
                                     }
                                 }) { Icon(Icons.Filled.Delete, "删除", tint = SMuted, modifier = Modifier.size(18.dp)) }
+                                else Text("外部只读", color = SMuted, fontSize = 12.sp)
                             }
                         }
                     }

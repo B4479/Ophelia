@@ -35,7 +35,6 @@ fun LorebookListInline(
     db: Db,
     refreshKey: Int,
     onOpen: (Lorebook) -> Unit,
-    onCreate: () -> Unit,
 ) {
     var books by remember { mutableStateOf(listOf<Lorebook>()) }
     var counts by remember { mutableStateOf(mapOf<Long, Int>()) }
@@ -350,7 +349,7 @@ private fun LoreEntryDialog(
     var keys2 by remember(existing) { mutableStateOf(existing?.keys2 ?: "") }
     var selective by remember(existing) { mutableStateOf(existing?.selective ?: false) }
     var caseSensitive by remember(existing) { mutableStateOf(existing?.caseSensitive ?: false) }
-    var scanDepth by remember(existing) { mutableStateOf(existing?.scanDepth ?: 0) }
+    var scanDepth by remember(existing) { mutableIntStateOf(existing?.scanDepth ?: 0) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

@@ -1,14 +1,41 @@
 #!/usr/bin/env python3
-"""Check all packaged arm64 ELF LOAD alignments and uncompressed ZIP offsets."""
+"""Check all packaged 64-bit ELF LOAD alignments and uncompressed ZIP offsets."""
 import json
 import struct
 import sys
 import zipfile
 from pathlib import Path
 
-def check(path):
+def verify_release(apk, abi):
+    """Check distribution APKs after R8 and ABI splitting, before and after signing."""
+    required = {"libandroidx.graphics.path.so", "libllama_bridge.so", "libmlkit_google_ocr_pipeline.so",
+                "libonnxruntime.so", "libonnxruntime4j_jni.so"}
+    native = {n for n in apk.namelist() if n.endswith(".so")}
+    if native != {"lib/"+abi+"/"+name for name in required}:
+        raise ValueError(f"Unexpected native payload for {abi}: {sorted(native)}")
+    machine = {"arm64-v8a": 183, "x86_64": 62}[abi]
+    for name in native:
+        with apk.open(name) as stream:
+            if struct.unpack_from("<H", stream.read(20), 18)[0] != machine:
+                raise ValueError("Incorrect ELF machine: "+name)
+    # Check the code actually delivered. The PDF library's unused EST client
+    # contains a permissive trust manager that must not enter either APK.
+    missing = {b"Lorg/bouncycastle/cms/", b"Lcom/tom_roush/pdfbox/pdmodel/PDDocument;",
+               b"Lai/onnxruntime/OrtSession;", b"Lio/dsh/localkb/MainActivity;"}
+    for name in apk.namelist():
+        if name.startswith("classes") and name.endswith(".dex"):
+            data = apk.read(name)
+            if b"Lorg/bouncycastle/est/" in data:
+                raise ValueError("Unexpected EST code in "+name)
+            missing = {marker for marker in missing if marker not in data}
+    if missing:
+        raise ValueError(f"Missing runtime classes: {sorted(missing)}")
+
+def check(path, abi=None):
     results = []
     with zipfile.ZipFile(path) as apk, open(path, "rb") as raw:
+        if abi is not None:
+            verify_release(apk, abi)
         for entry in apk.infolist():
             if not entry.filename.endswith(".so"): continue
             data = apk.read(entry)
@@ -28,4 +55,4 @@ def check(path):
     if not results: raise ValueError("APK has no native libraries")
     return results
 if __name__ == "__main__":
-    print(json.dumps(check(Path(sys.argv[1])),ensure_ascii=False,indent=2))
+    print(json.dumps(check(Path(sys.argv[1]), *sys.argv[2:]),ensure_ascii=False,indent=2))

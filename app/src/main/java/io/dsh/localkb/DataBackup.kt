@@ -34,6 +34,9 @@ object DataBackup {
         if (!cleaned.compareAndSet(false, true)) return
         context.noBackupFilesDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("ophelia-preview-") }
             ?.forEach { it.deleteRecursively() }
+        context.noBackupFilesDir.listFiles()?.filter {
+            it.isDirectory && it.name.startsWith("voice-import-") && it.lastModified() < System.currentTimeMillis() - 86_400_000L
+        }?.forEach { it.deleteRecursively() }
         context.filesDir.listFiles()?.filter { it.isDirectory && it.name.startsWith(".restore-done-") }
             ?.forEach { it.deleteRecursively() }
     }
@@ -255,7 +258,7 @@ object DataBackup {
                             val file = File(dir, path)
                             require(file.canonicalPath.startsWith(dir.canonicalPath + File.separator))
                             val size = data.readLong()
-                            require(size >= 0 && size < dir.usableSpace - 16 * 1024 * 1024) { "存储空间不足" }
+                            StorageBudget.requireBytes(context, dir, size, 16 * StorageBudget.MIB)
                             file.parentFile!!.mkdirs()
                             require(file.createNewFile())
                             file.outputStream().use { copyExactly(data, it, size, buffer) }

@@ -66,7 +66,7 @@ def click(node, hold=False):
 def import_document():
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp)/DOCUMENT
-        source.write_text(f"{KEY} 的离线测试回执为 {RESULT}。",encoding="utf-8")
+        source.write_text(f"中央处理器的离线测试回执为 {RESULT}。查询编号为 {KEY}。",encoding="utf-8")
         dest = "/sdcard/Download/"+DOCUMENT
         adb("push",str(source),dest)
         shell("am","broadcast","-a","android.intent.action.MEDIA_SCANNER_SCAN_FILE","-d","file://"+dest)
@@ -114,18 +114,34 @@ def import_document():
         time.sleep(0.75)
     tap("开始导入")
     find("就绪",30)
-    print("Imported offline fixture into v0.5.0",flush=True)
+    print("Imported offline fixture",flush=True)
+
+def open_completed_index():
+    # Verify the bundled ONNX model actually produced embeddings and that
+    # background indexing finished after restart, even on an upgraded database.
+    for attempt in range(6):
+        tap("检索加速")
+        try:
+            find("已完成 1 / 1 份语义文档",3)
+            break
+        except AssertionError:
+            if attempt == 5:
+                raise
+            tap("返回")
+            time.sleep(2)
 
 def main(previous,candidate=None,version=None):
     assert "1" in (shell("getprop","ro.kernel.qemu"),shell("getprop","ro.boot.qemu"))
     assert "package:"+APP not in shell("pm","list","packages",APP)
-    assert "Success" in adb("install",previous)
+    fresh = previous == "-"
+    if fresh and not candidate:
+        raise ValueError("A fresh installation requires a candidate")
+    assert "Success" in adb("install",candidate if fresh else previous)
     api=int(shell("getprop","ro.build.version.sdk"))
     if api>=30:
         shell("cmd","connectivity","airplane-mode","enable")
     else:
         shell("settings","put","global","airplane_mode_on","1")
-        shell("am","broadcast","-a","android.intent.action.AIRPLANE_MODE","--ez","state","true")
     shell("svc","wifi","disable")
     shell("svc","data","disable")
     assert shell("settings","get","global","airplane_mode_on")=="1"
@@ -135,26 +151,48 @@ def main(previous,candidate=None,version=None):
     shell("input","text",MARKER)
     tap("创建")
     find(MARKER)
-    print("Created fixture in v0.5.0",flush=True)
+    print("Created fixture library",flush=True)
     import_document()
     if candidate is None:
         return
     shell("am","force-stop",APP)
-    assert "Success" in adb("install","-r",candidate)
+    if not fresh:
+        assert "Success" in adb("install","-r",candidate)
     assert "versionName="+version in shell("dumpsys","package",APP)
     launch()
-    find(MARKER)
+    tap(MARKER)
+    open_completed_index()
+    if fresh:
+        tap("关闭并清理")
+        find("已关闭加速")
+        tap("检索加速")
+        find("已关闭 · 加速数据")
+        tap("开启加速")
+        time.sleep(3)
+        open_completed_index()
+    tap("返回")
+    tap("同义词")
+    find("使用内置同义词")
+    tap("取消")
     tap("搜原文")
     tree=ui()
     assert "开始使用 Ophelia" not in ET.tostring(tree,encoding="unicode")
+    # "cpu" is absent from the imported file. Require both the original
+    # receipt and the synonym evidence label before testing the literal ID.
+    tap("android.widget.EditText")
+    shell("input","text","cpu")
+    tap("发送")
+    find(RESULT,30)
+    find("同义词 · 中央处理器")
     tap("android.widget.EditText")
     shell("input","text",KEY)
     tap("发送")
-    find(RESULT,30)
+    find(" · 原词",30)
     assert shell("settings","get","global","airplane_mode_on")=="1"
     assert shell("pidof",APP)
     assert "Process: "+APP+"," not in adb("logcat","-d","-b","crash")
-    print("PASS signed in-place upgrade, fixture retained and exact offline text retrieved")
+    mode = "fresh install and restart" if fresh else "signed in-place upgrade"
+    print(f"PASS {mode}, persisted offline document, index ready, alias and literal retrieval")
 
 if __name__=="__main__":
     try:

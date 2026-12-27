@@ -72,7 +72,7 @@ class GsvEngine(
 
         val e = OrtEnvironment.getEnvironment()
         val defaultThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-        val threads = System.getProperty("koe.threads", defaultThreads.toString()).toIntOrNull() ?: defaultThreads
+        val threads = System.getProperty("koe.threads")?.toIntOrNull()?.takeIf { it > 0 } ?: defaultThreads
         val ep = System.getProperty("koe.ep", "cpu")
         val o = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)

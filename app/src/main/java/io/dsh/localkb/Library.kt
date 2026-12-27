@@ -25,7 +25,7 @@ object Library {
         sql.execSQL("CREATE TABLE IF NOT EXISTS project_note(id INTEGER PRIMARY KEY AUTOINCREMENT,kb_id INTEGER,body TEXT,refs TEXT,created INTEGER)")
         sql.execSQL("CREATE TABLE IF NOT EXISTS file_cleanup(path TEXT PRIMARY KEY)")
         sql.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts4(tokens,tokenize=simple)")
-        sql.execSQL("CREATE TABLE IF NOT EXISTS indexed_chunk(id INTEGER PRIMARY KEY, length INTEGER)")
+        sql.execSQL("CREATE TABLE IF NOT EXISTS indexed_chunk(id INTEGER PRIMARY KEY, length INTEGER, doc_id INTEGER)")
         sql.execSQL("""CREATE TRIGGER IF NOT EXISTS forget_chunk AFTER DELETE ON chunk BEGIN
             DELETE FROM terms WHERE docid=OLD.id;
             DELETE FROM indexed_chunk WHERE id=OLD.id;
@@ -102,8 +102,9 @@ object Library {
         val info=org.json.JSONObject().put("libraries",JSONArray(source.libraries)).put("mode",source.mode)
             .put("local",source.local)
         val versions=JSONArray()
+        val selected=source.docs.toHashSet()
         for(kb in source.libraries) {
-            editions(db,kb).values.filter { it.id in source.docs }.forEach { entry ->
+            editions(db,kb).values.filter { it.id in selected }.forEach { entry ->
                 versions.put(JSONArray().put(entry.id).put(entry.version).put(entry.date).put(entry.fingerprint))
             }
         }

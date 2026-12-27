@@ -44,7 +44,7 @@ private val TABS = listOf(
 @Composable
 fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
     val offline = remember { AppNetwork.offline(db) }
-    var tabIndex by remember { mutableStateOf(0) }
+    var tabIndex by remember { mutableIntStateOf(0) }
     val type = TABS[tabIndex].first
 
     var cloudList by remember { mutableStateOf(listOf<CloudModel>()) }
@@ -55,7 +55,7 @@ fun ModelCenterScreen(db: Db, onBack: () -> Unit) {
     var showAddCloud by remember { mutableStateOf(false) }
     var editCloud by remember { mutableStateOf<CloudModel?>(null) }
     var confirmDelete by remember { mutableStateOf<Pair<CloudModel?, Catalog.Model?>?>(null) }
-    var tick by remember { mutableStateOf(0) }   // 刷新已安装状态
+    var tick by remember { mutableIntStateOf(0) }   // 刷新已安装状态
     val scope = rememberCoroutineScope()
     val downloads = remember { java.util.concurrent.ConcurrentHashMap<String, StreamCanceller>() }
     DisposableEffect(Unit) { onDispose { downloads.values.forEach { it.cancel() } } }

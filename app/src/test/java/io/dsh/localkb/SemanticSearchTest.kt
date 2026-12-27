@@ -88,15 +88,17 @@ class SemanticSearchTest {
             check(db.commitImportPage(d,g,1,1,body.length,listOf(Triple(1,body,vec)),body))
             db.writableDatabase.execSQL("UPDATE library_doc SET profile=? WHERE id=?",arrayOf(Library.PROFILE,d))
             db.importStatus(d,g,"ready")
+            VectorBlocks.prepare(db,d)
             val row=db.chatById(db.createChat("work","work",null,k))!!
             val s=Library.resolve(db,row)
             val f=Knowledge.search(context,db,s,q,emptyList(),"") {query}
             val cut=ContextBuilder.hits(f.usable,360,1700,5,f.query).firstOrNull()
-            if(i in setOf(0,2,3,5,6,7,8,9,10,15)) {
+            if(i!=1 && i!=14) {
                 assertEquals(q,"",f.reason)
                 assertTrue(q,cut?.text?.contains(body.takeLast(8))==true)
             }
-            if(i==1) assertTrue(q,f.usable.isEmpty())
+            if(i==1 || i==14) assertTrue(q,f.usable.isEmpty())
+            if(i in 11..13) assertEquals(body,f.usable.single().synonym)
             val sim=query.indices.sumOf{query[it].toDouble()*vec[it]}
             observations.add("query="+q+" doc="+body.takeLast(24)+" cosine="+sim+" signals="+f.hits.map{it.signal}+
                 " denseScores="+f.hits.map{it.dense}+" usable="+f.usable.size+" reason=["+f.reason+"] retainedTail="+(cut?.text?.contains(body.takeLast(8))))
@@ -114,6 +116,7 @@ class SemanticSearchTest {
             db.addChunks(k,d,List(n){ Triple(it+1,"条目"+it,q) })
             db.writableDatabase.execSQL("UPDATE library_doc SET profile=? WHERE id=?",arrayOf(Library.PROFILE,d))
             db.importStatus(d,g,"ready")
+            VectorBlocks.prepare(db,d)
             val s=Library.resolve(db,db.chatById(db.createChat("work","bench",null,k))!!)
             fun run(v:FloatArray) = Hybrid.searchMulti(db,listOf(k),"zzzz",v,mapOf(k to 5),16,s,false)
             val none=floatArrayOf()

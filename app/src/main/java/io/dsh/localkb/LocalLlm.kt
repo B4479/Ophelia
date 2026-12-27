@@ -1,6 +1,5 @@
 package io.dsh.localkb
 
-import android.content.Context
 import android.util.Log
 import java.io.File
 
@@ -142,7 +141,6 @@ object LocalLlm {
      */
     @Synchronized
     fun chat(
-        context: Context,
         system: String,
         history: List<Pair<String, String>>,
         user: String,

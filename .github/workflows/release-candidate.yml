@@ -37,10 +37,16 @@ jobs:
           g++ -std=c++17 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" tests/native_stream_test.cpp -o "$RUNNER_TEMP/native-stream-test"
           "$RUNNER_TEMP/native-stream-test"
       - name: Application regression tests and release build
-        run: bash gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --no-daemon --console=plain
+        run: bash gradlew :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleRelease --no-daemon --console=plain
+      - name: Verify both APKs, native alignment and PDF dependency boundaries
+        run: |
+          for abi in arm64-v8a x86_64; do
+            python3 tools/verify_apk.py "app/build/outputs/apk/release/app-$abi-release-unsigned.apk" "$abi"
+          done
       - if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: unsigned-release
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          path: app/build/outputs/apk/release/app-*-release-unsigned.apk
+          if-no-files-found: error
           retention-days: 7

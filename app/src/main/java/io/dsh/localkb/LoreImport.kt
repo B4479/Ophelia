@@ -169,7 +169,7 @@ object LoreImport {
                 else -> MODE_ALWAYS
             }
             runCatching {
-                val id = db.addLoreEntry(
+                db.addLoreEntry(
                     bookId,
                     e.title,
                     e.content,
