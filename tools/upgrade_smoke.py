@@ -48,7 +48,7 @@ def tap(label):
     click(find(label))
 
 def click(node):
-    x1,y1,x2,y2=map(int,re.findall(r"\d+",node["bounds"]))
+    x1,y1,x2,y2=map(int,re.findall(r"-?\d+",node.get("bounds","")))
     shell("input","tap",str((x1+x2)//2),str((y1+y2)//2))
     time.sleep(0.6)
 
@@ -63,7 +63,7 @@ def import_document():
     tap("导入文件")
     time.sleep(1)
     tree = ui()
-    if DOCUMENT not in ET.tostring(tree,encoding="unicode"):
+    if not any(DOCUMENT in n.get("text","") for n in tree.iter("node")):
         # The document picker starts on Recents on some API levels.
         if not any(n.get("text")=="Downloads" for n in tree.iter("node")):
             menu=next((n for n in tree.iter("node")
