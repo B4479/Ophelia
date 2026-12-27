@@ -1,0 +1,7 @@
+// Only expose the verified test runtime to this CI build.
+beforeSettings { settings ->
+    settings.dependencyResolutionManagement.repositories.maven {
+        url = new File(System.getProperty('user.home'), '.m2/repository').toURI()
+        content { includeVersion('org.robolectric', 'nativeruntime-dist-compat', '1.0.16') }
+    }
+}

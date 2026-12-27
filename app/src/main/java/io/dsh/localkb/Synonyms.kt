@@ -86,7 +86,7 @@ internal object Synonyms {
     private val questionPrefix=Regex("^(?:如何|怎么|怎样|是否|能否|可以)")
     private val intent=Regex("^(?:的|如何|怎么|怎样|是否|能否|可以|多少钱|价格|价钱|售价|用途|保修|质保|维护|保存|储存|费用|使用|故障|售后|时间|说明|操作|标准|安装|申请|要求|流程|期限)")
     // Deliberately exclude related but non-equivalent terms such as 退货/退款 and 订金/定金.
-    private val builtIn by lazy {
+    val builtIn:Map<String,List<String>> by lazy {
         parse("""
             西红柿=番茄
             土豆=马铃薯=洋芋
@@ -191,7 +191,9 @@ internal object Synonyms {
             require(words.distinct().size==words.size && words.none(result::containsKey)) {
                 "第 ${index+1} 行有重复词，同一个词只能属于一组"
             }
-            words.forEach { result[it]=words.filterNot { other -> other==it } }
+            // Prefer the most specific literal when two aliases overlap in the same excerpt.
+            val longestFirst=words.sortedByDescending { it.length }
+            words.forEach { result[it]=longestFirst.filterNot { other -> other==it } }
         }
         return result
     }
@@ -218,11 +220,24 @@ internal object Synonyms {
     fun plan(value:Vocabulary,question:String):Expansion? {
         val q=Hybrid.norm(question)
         if(q.length !in 2..40 || q.any { it.isDigit() || it in "“”‘’\"'《》/_.-「」" }) return null
-        val subject=clean(q)
-        if(subject.length<2) return null
         val custom=if(value.custom.isBlank()) emptyMap() else runCatching { parse(value.custom) }.getOrNull() ?: return null
+        // A word may itself start with a request verb ("搜索引擎") or finish
+        // with a question particle. Try the intact term before peeling wrappers.
+        var phrase=q.trimEnd('？','?','。','！','!').trimEnd()
+        while(phrase.length>=2) {
+            expand(phrase,value.enabled,custom)?.let { return it }
+            val shorter=phrase.replace(ending,"").trimEnd()
+            if(shorter!=phrase) expand(shorter,value.enabled,custom)?.let { return it }
+            val next=phrase.replaceFirst(head,"")
+            if(next==phrase) break
+            phrase=next
+        }
+        return null
+    }
+
+    private fun expand(subject:String,enabled:Boolean,custom:Map<String,List<String>>):Expansion? {
         val action=hourWord(subject)
-        if(value.enabled && action!=null) {
+        if(enabled && action!=null) {
             val terms=if(action in opening) opening else closing
             if(terms.none(custom::containsKey)) {
                 val alternatives=(terms-action)+schedules.filterNot(custom::containsKey)
@@ -232,11 +247,11 @@ internal object Synonyms {
         // Longest subject first. A user-defined group shadows overlapping built-in groups.
         for(end in minOf(subject.length,24) downTo 2) {
             val word=subject.take(end)
-            val terms=custom[word] ?: if(value.enabled) builtIn[word]?.takeUnless { it.any(custom::containsKey) } else null
+            val terms=custom[word] ?: if(enabled) builtIn[word]?.takeUnless { it.any(custom::containsKey) } else null
             if(terms==null) continue
             val rest=subject.drop(end).trim()
             if(rest.isNotEmpty() && !intent.containsMatchIn(rest)) continue
-            val qualifier=rest.removePrefix("的").replace(questionPrefix,"")
+            val qualifier=rest.removePrefix("的").replace(questionPrefix,"").replace(ending,"").trimEnd()
             val qualifiers=when(qualifier) {
                 "价格","多少钱","售价","价钱" -> listOf("价格","售价","价钱")
                 "保修","质保" -> listOf("保修","质保")

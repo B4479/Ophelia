@@ -49,6 +49,41 @@ class AliasSearchTest {
             if(!Hybrid.norm(b).contains(Hybrid.norm(a))) assertEquals(a,Hybrid.norm(b),h.synonym)
         }
     }
+    @Test fun everyBuiltInPairRoundTripsWithoutEmbedding() {
+        val cases=Synonyms.builtIn.flatMap { (word,aliases) -> aliases.map { word to it } }
+        assertEquals(218,cases.size)
+        val report=java.io.File("build/reports/knowledge").apply { mkdirs() }
+            .resolve("all-aliases-"+android.os.Build.VERSION.SDK_INT+".tsv")
+        report.bufferedWriter().use { out ->
+            out.appendLine("query\tsource\tmatch\tuseful")
+            for((query,word) in cases) {
+                val label="$query -> $word"
+                val library=db.createKb("Scope")
+                val doc=add("试验资料。$word。",library)
+                val hit=find(query,library).singleOrNull()
+                assertEquals(label,doc,hit?.docId)
+                assertTrue(label,Knowledge.useful(hit!!))
+                if(query in word) {
+                    assertEquals(label,4,hit.signal)
+                    assertNull(label,hit.synonym)
+                } else assertEquals(label,word,hit.synonym)
+                out.appendLine("$query\t$word\t${hit.synonym ?: "literal"}\ttrue")
+            }
+        }
+    }
+
+    @Test fun preserveTermsThatLookLikeRequestWordsOrQuestionParticles() {
+        add("搜寻引擎的使用说明")
+        for(q in listOf("搜索引擎","搜索引擎是什么？","请问搜索引擎是什么？","搜索搜索引擎","请问搜索引擎的使用说明")) {
+            assertEquals(q,"搜寻引擎",find(q).single().synonym)
+        }
+        Synonyms.save(db,kb,Synonyms.Vocabulary(true,"查找记录=检索历史\n网吧=网络咖啡厅"))
+        add("网络咖啡厅")
+        add("检索历史")
+        assertEquals("网络咖啡厅",find("网吧").single().synonym)
+        assertEquals("检索历史",find("请问查找记录呢").single().synonym)
+    }
+
     @Test fun retainsFullOriginalAndPositionsNearEnd() {
         val doc=add("甲".repeat(390)+"。番茄保存方法为避光放置。")
         val alias=find("西红柿怎么保存").single()
@@ -155,6 +190,33 @@ class AliasSearchTest {
         assertEquals(result.map { it.text.length }.sorted(),result.map { it.text.length })
         val literal=add("这是一颗西红柿，别称番茄")
         assertEquals(literal,find("西红柿").first().docId)
+    }
+
+    @Test fun laterEnglishHitsSurviveAWindowOfInvalidIdentifiers() {
+        val doc=db.addDoc(kb,"identifiers","text")
+        db.addChunks(kb,doc,List(200) { Triple(it+1,"cpu_$it",floatArrayOf()) })
+        db.importStatus(doc,db.importGeneration(doc)!!,"ready")
+        val valid=add("这里出现了一个独立的 CPU 词项。")
+        assertEquals(valid,find("cpu").single().docId)
+        assertEquals(valid,find("中央处理器").single().docId)
+        assertEquals("cpu",find("中央处理器").single().synonym)
+    }
+
+    @Test fun orderedSearchPreservesRepeatsAndCustomQualifiersAcrossLibraries() {
+        val other=db.createKb("Other")
+        val custom=Synonyms.Vocabulary(true,"主题曲=啦啦啦\n查资料=查找资料")
+        for(group in listOf(kb,other)) {
+            Synonyms.save(db,group,custom)
+            add("啦啦，啦，价格为 30 元",group)
+            add("查找与资料，价格为 5 元",group)
+        }
+        val lyric=add("活动歌单中包含啦啦啦，价格为 20 元",other)
+        val guide=add("查找资料的价格为 10 元",kb)
+        fun multi(q:String)=Hybrid.searchMulti(db,listOf(kb,other),q,floatArrayOf(),mapOf(kb to 5,other to 5),5)
+        assertEquals(lyric,multi("主题曲").single().docId)
+        assertEquals(lyric,multi("主题曲多少钱").single().docId)
+        assertEquals(guide,multi("查资料价格").single().docId)
+        assertEquals(guide,find("查资料").single().docId)
     }
 
     @Test fun openingAloneDoesNotEstablishTheClosingTime() {

@@ -122,11 +122,16 @@ class CorpusSearchTest {
             assertEquals(s.docs.take(10),found.map { it.docId })
         }
         record("hybrid") { assertTrue(search("青松",queries[it]).first().text.contains("青松")) }
-        Synonyms.save(db,kb,Synonyms.Vocabulary(true,"指南=手册"))
+        Synonyms.save(db,kb,Synonyms.Vocabulary(true,"指南=手册\n词条=手册条目"))
         record("alias") {
             val found=search("指南",blank)
             assertEquals(10,found.size)
             assertTrue(found.all { it.synonym=="手册" && it.signal==3 })
+        }
+        record("longAlias") {
+            val found=search("词条",blank)
+            assertEquals(10,found.size)
+            assertTrue(found.all { it.synonym=="手册条目" && it.signal==3 })
         }
     }
 }

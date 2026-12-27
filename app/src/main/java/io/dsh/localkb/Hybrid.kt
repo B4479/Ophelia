@@ -152,6 +152,15 @@ object Hybrid {
 
     private fun lengthBonus(length:Int) = 0.2f/(1+length/350f)
 
+    // The v23+ index stores all surviving bigrams of a Han run consecutively.
+    // Keep repeated pairs and their order. A partial match on the first pair
+    // alone can otherwise cause thousands of unnecessary source reads.
+    private fun literalMatch(word:String):String {
+        val terms=tokenize(word)
+        if(terms.size==1) return encoded(terms.first())
+        return terms.joinToString(" ",prefix="\"",postfix="\"",transform=::encoded)
+    }
+
     /**
      * For a single library, an exact term (or any one of its aliases) can
      * contribute at most 32 rows. A shorter row always outranks a longer row
@@ -163,16 +172,14 @@ object Hybrid {
         val seen=HashSet<Long>()
         for((index,word) in words.withIndex()) {
             val hanPair=word.length==2 && word.all { it.code>127 }
-            val terms=tokenize(word).distinct()
-            if(terms.isEmpty()) continue
-            val match=terms.joinToString(" ",transform=::encoded)
-            val cap=when { hanPair -> " LIMIT 32"; probeOnly -> " LIMIT 64"; else -> "" }
+            val match=literalMatch(word)
             var found=0
-            sql.rawQuery("""SELECT i.id,i.length FROM terms
+            val select="""SELECT i.id,i.length FROM terms
                 CROSS JOIN indexed_chunk i ON i.id=terms.docid
                 CROSS JOIN doc d ON d.id=coalesce(i.doc_id,(SELECT doc_id FROM chunk WHERE id=i.id))
                 CROSS JOIN library_doc l ON l.id=d.id
-                WHERE terms MATCH ? AND $where ORDER BY i.length,i.id$cap""",arrayOf(match)).use { c ->
+                WHERE terms MATCH ? AND $where ORDER BY i.length,i.id"""
+            fun collect(limit:String) = sql.rawQuery(select+limit,arrayOf(match)).use { c ->
                 val batch=LinkedHashMap<Long,Int>()
                 while(found<32) {
                     batch.clear()
@@ -196,7 +203,13 @@ object Hybrid {
                     }
                     if(c.isAfterLast) break
                 }
+                c.count
             }
+            // Let SQLite use a bounded top-N sorter even for common long aliases.
+            // If the first window contains too many false positives (e.g. CPU_1),
+            // keep looking. A phrase probe already has its own full fallback.
+            val count=collect(if(hanPair) " LIMIT 32" else " LIMIT 64")
+            if(count==64 && found<32 && !probeOnly) collect(" LIMIT -1 OFFSET 64")
             if(index==0 && found==32) break
         }
     }
@@ -308,8 +321,9 @@ object Hybrid {
                     }
                     continue
                 }
-                val terms=if(plan==null) tokens else words.mapNotNull { tokenize(it).firstOrNull() }.distinct()
-                if(terms.isEmpty()) continue
+                val match=if(plan==null) tokens.joinToString(" OR ",transform=::encoded)
+                    else words.joinToString(" OR ",transform=::literalMatch)
+                if(match.isEmpty()) continue
                 // Keep text out of the potentially very long FTS cursor. Fetch it
                 // by primary key in small batches regardless of the number of hits.
                 sql.rawQuery("""SELECT i.id FROM terms
@@ -317,7 +331,7 @@ object Hybrid {
                     CROSS JOIN doc d ON d.id=coalesce(i.doc_id,(SELECT doc_id FROM chunk WHERE id=i.id))
                     CROSS JOIN library_doc l ON l.id=d.id
                     WHERE terms MATCH ? AND $documents${omit("i")}$restrict""",
-                    arrayOf(terms.joinToString(" OR ",transform=::encoded))).use { postings ->
+                    arrayOf(match)).use { postings ->
                     val ids=ArrayList<Long>(192)
                     while(true) {
                         ids.clear()
