@@ -14,3 +14,9 @@ class PickerTest(TestCase):
                 smoke.click(item)
                 shell.assert_called_once_with("input", "tap", "30", "50")
                 shell.reset_mock()
+
+    def test_file_selection_prefers_filename_over_preview(self):
+        tree = fromstring('<hierarchy><node content-desc="Preview the file probe.txt"/>'
+                          '<node text="probe.txt" bounds="[14,21][16,25]"/></hierarchy>')
+        with patch.object(smoke, "ui", return_value=tree):
+            self.assertEqual(smoke.find("probe.txt", 1)["bounds"], "[14,21][16,25]")

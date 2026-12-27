@@ -36,9 +36,16 @@ def find(label, attempts=12):
             tree = ui()
             nodes = [n.attrib for n in tree.iter("node")]
             last = str([(x.get("text"),x.get("content-desc")) for x in nodes])[:1200]
-            for node in nodes:
-                if any(label in node.get(k,"") for k in ("text","content-desc","class")):
-                    return node
+            # Android 11 exposes a separate "Preview the file ..." button
+            # before the filename. Opening that preview does not select the file.
+            for field in ("text", "content-desc", "class"):
+                for node in nodes:
+                    if node.get(field)==label:
+                        return node
+            for field in ("text", "content-desc"):
+                for node in nodes:
+                    if label in node.get(field,"") and not node.get(field,"").startswith("Preview the file "):
+                        return node
         except (ET.ParseError, subprocess.CalledProcessError):
             pass
         time.sleep(1)
@@ -70,11 +77,15 @@ def import_document():
                        if n.get("content-desc") in ("Show roots","Open navigation drawer","Navigate up")),None)
             click(menu if menu is not None else find("android.widget.ImageButton"))
         tap("Downloads")
+    # Tap the text, not the preview affordance on the document icon.
     tap(DOCUMENT)
+    time.sleep(1)
     tree = ui()
     if "导入预览" not in ET.tostring(tree,encoding="unicode"):
         for node in tree.iter("node"):
-            if node.get("text","").upper() in ("OPEN","SELECT","DONE") or node.get("resource-id","").endswith(":id/action_menu_select"):
+            if (node.get("text","").upper() in ("OPEN","SELECT","DONE")
+                    or node.get("content-desc","").upper() in ("OPEN","SELECT","DONE")
+                    or node.get("resource-id","").endswith(":id/action_menu_select")):
                 click(node)
                 break
     tap("开始导入")
