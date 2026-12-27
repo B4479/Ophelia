@@ -14,6 +14,10 @@ permissions:
 jobs:
   upgrade:
     if: github.repository == 'B4479/Ophelia'
+    # The REST release list omits unpublished drafts for read-only tokens.
+    # Expose the job token only to the asset fetch step, never to the emulator.
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -52,16 +56,35 @@ jobs:
             test "$(tr -d '\r\n' < "$RUNNER_TEMP/$tag/SOURCE-COMMIT.txt")" = "$GITHUB_SHA"
           fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Install the API ${{ matrix.api }} system image
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          sdkmanager 'platform-tools' 'emulator' 'system-images;android-${{ matrix.api }};google_apis;x86_64'
       - name: Test offline document import and signed upgrade on API ${{ matrix.api }}
+        env:
+          ANDROID_USER_HOME: ${{ runner.temp }}/ophelia
+          ANDROID_AVD_HOME: ${{ runner.temp }}/ophelia/avd
+          ANDROID_EMULATOR_HOME: ${{ runner.temp }}/ophelia
         run: |
           set -euo pipefail
           sudo chmod 666 /dev/kvm
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          sdkmanager 'platform-tools' 'emulator' 'system-images;android-${{ matrix.api }};google_apis;x86_64'
-          echo no | avdmanager create avd -n upgrade -k 'system-images;android-${{ matrix.api }};google_apis;x86_64' --force
-          emulator -avd upgrade -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -no-metrics > "$RUNNER_TEMP/emu.log" 2>&1 &
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n upgrade -p "$ANDROID_AVD_HOME/upgrade.avd" -k 'system-images;android-${{ matrix.api }};google_apis;x86_64' --force
+          test -s "$ANDROID_AVD_HOME/upgrade.avd/config.ini"
+          printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-${{ matrix.api }}\n' "$ANDROID_AVD_HOME/upgrade.avd" > "$ANDROID_AVD_HOME/upgrade.ini"
+          emulator -list-avds | grep -Fx upgrade
+          adb start-server
+          emulator -avd upgrade -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader -no-metrics > "$RUNNER_TEMP/emu.log" 2>&1 &
+          emu=$!
           trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
-          timeout 360 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 2; done' || { tail -50 "$RUNNER_TEMP/emu.log"; exit 1; }
+          for i in {1..150}; do
+            if ! kill -0 "$emu" 2>/dev/null; then tail -60 "$RUNNER_TEMP/emu.log"; exit 1; fi
+            if timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
+            sleep 2
+          done
+          adb shell getprop sys.boot_completed | grep -q 1 || { tail -60 "$RUNNER_TEMP/emu.log"; exit 1; }
           adb shell input keyevent 82
           adb shell getprop ro.product.cpu.abilist
           adb shell wm size 1080x2220
